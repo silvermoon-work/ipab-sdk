@@ -1,0 +1,46 @@
+packages:
+  - packages/*
+
+engineStrict: true
+saveExact: false
+strictPeerDependencies: true
+
+allowBuilds:
+  esbuild: true
+
+catalog:
+  "@ipab/app-sdk": 0.1.0-rc.1
+  "@ipab/bundle": 0.1.0-rc.14
+  "@ipab/bundle-builder": 0.1.0-rc.14
+  "@ipab/cli": 0.1.0-rc.24
+  "@ipab/ipfs-store": 0.1.0-rc.9
+  "@modelcontextprotocol/sdk": 1.32.2
+  zod: 4.6.7
+  jsdom: 26.1.0
+  multiformats: 14.0.5
+  esbuild: 0.28.2
+  "@eslint/js": 10.0.1
+  "@types/node": 26.6.6
+  "@vitest/coverage-v8": 5.1.0
+  eslint: 10.15.0
+  globals: 17.14.0
+  prettier: 3.10.1
+  publint: 0.3.25
+  rimraf: 6.1.4
+  turbo: 2.11.11
+  typescript: 6.0.3
+  typescript-eslint: 8.72.2
+  vitest: 5.1.0
+
+minimumReleaseAgeExclude:
+  - "@eslint/config-array@0.23.6"
+  - eslint@10.15.0
+  - "@silvermoon-work/devtool.package-smoke@0.1.0"
+  - "@silvermoon-work/devtool.publish-gate@0.2.0"
+  - "@ipab/app-sdk@0.1.0-rc.1"
+  - "@ipab/bundle@0.1.0-rc.14"
+  - "@ipab/bundle-builder@0.1.0-rc.14"
+  - "@ipab/cli@0.1.0-rc.24"
+  - "@ipab/ipfs-store@0.1.0-rc.9"
+patchedDependencies:
+  "@silvermoon-work/devtool.package-smoke@0.1.0": patches/@silvermoon-work__devtool.package-smoke@0.1.0.patch

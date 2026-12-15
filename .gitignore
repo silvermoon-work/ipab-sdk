@@ -1,0 +1,23 @@
+coverage/
+dist/
+node_modules/
+*.tgz
+*.tsbuildinfo
+.turbo/
+.release-artifacts/
+.env
+.env.*
+!.env.example
+.npmrc.local
+.test-work/
+.cache/
+.content-*/
+.DS_Store
+.idea/
+.vscode/
+
+# Cloudflare Worker local state and operator keys
+.wrangler/
+.dev.vars
+.keys/
+.ipab/

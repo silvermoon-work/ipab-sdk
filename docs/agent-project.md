@@ -4,8 +4,9 @@ This file supplements `AGENTS.md` for `silvermoon-work/ipab-sdk`.
 
 ## Scope
 
-This repository hosts the three upper-layer IPAB App SDK packages:
+This repository hosts the four upper-layer IPAB App SDK packages:
 
+- `packages/bundle-preview-ui` (`@ipab/bundle-preview-ui`)
 - `packages/mcp-apps-sdk` (`@ipab/mcp-apps-sdk`)
 - `packages/open-sdk` (`@ipab/open-sdk`)
 - `packages/web-app-sdk` (`@ipab/web-app-sdk`)
@@ -23,7 +24,7 @@ between packages in this repo (`@ipab/open-sdk` -> `@ipab/mcp-apps-sdk`) use
   `lint`, and `test-ci`.
 - `pnpm check-release` runs `format-check`, `build`, `lint-package`,
   `typecheck`, `lint`, `test-coverage`, and `test-package-smoke`.
-- `scripts/package-smoke.mjs` verifies that all 3 deliverable packages pack,
+- `scripts/package-smoke.mjs` verifies that all 4 deliverable packages pack,
   install, and import cleanly across every declared export subpath (excluding
   `./package.json`).
 - Never pass `--registry` to `pnpm` or `npm` locally; respect the configured

@@ -38,6 +38,10 @@
     "lint-package": {
       "outputs": []
     },
+    "@ipab/bundle-preview-ui#lint-package": {
+      "dependsOn": ["build"],
+      "outputs": []
+    },
     "@ipab/mcp-apps-sdk#lint-package": {
       "dependsOn": ["build"],
       "outputs": []

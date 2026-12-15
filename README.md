@@ -6,11 +6,12 @@ the core [`@ipab/app-sdk`](https://github.com/silvermoon-work/ipab) and
 
 ## Packages
 
-| Package                                         | Description                                                                                                      |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| [`@ipab/mcp-apps-sdk`](./packages/mcp-apps-sdk) | Layer 1 zero-port MCP Apps SDK and pure browser view client for IPAB applications.                               |
-| [`@ipab/open-sdk`](./packages/open-sdk)         | Layer 2 IPAB Open document domain framework (Viewer & Editor) built on `@ipab/app-sdk` and `@ipab/mcp-apps-sdk`. |
-| [`@ipab/web-app-sdk`](./packages/web-app-sdk)   | Local browser bridge for trusted Node IPAB applications.                                                         |
+| Package                                                   | Description                                                                                                      |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| [`@ipab/bundle-preview-ui`](./packages/bundle-preview-ui) | Framework-agnostic Web Component and React wrapper for rendering IPAB Bundle preview snapshots.                  |
+| [`@ipab/mcp-apps-sdk`](./packages/mcp-apps-sdk)           | Layer 1 zero-port MCP Apps SDK and pure browser view client for IPAB applications.                               |
+| [`@ipab/open-sdk`](./packages/open-sdk)                   | Layer 2 IPAB Open document domain framework (Viewer & Editor) built on `@ipab/app-sdk` and `@ipab/mcp-apps-sdk`. |
+| [`@ipab/web-app-sdk`](./packages/web-app-sdk)             | Local browser bridge for trusted Node IPAB applications.                                                         |
 
 ## Development
 

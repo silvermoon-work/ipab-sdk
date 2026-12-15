@@ -2,6 +2,7 @@ name: Publish npm package
 on:
   push:
     tags:
+      - "@ipab/app-sdk@*"
       - "@ipab/bundle-preview-ui@*"
       - "@ipab/mcp-apps-sdk@*"
       - "@ipab/open-sdk@*"
@@ -13,6 +14,7 @@ on:
         required: true
         type: choice
         options:
+          - "@ipab/app-sdk"
           - "@ipab/bundle-preview-ui"
           - "@ipab/mcp-apps-sdk"
           - "@ipab/open-sdk"

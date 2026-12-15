@@ -3,11 +3,32 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const names = JSON.parse(await readFile("smoke-packages.json", "utf8"));
-assert.equal(names.length, 4);
+assert.deepEqual([...names].sort(), [
+  "@ipab/app-sdk",
+  "@ipab/bundle-preview-ui",
+  "@ipab/mcp-apps-sdk",
+  "@ipab/open-sdk",
+  "@ipab/web-app-sdk",
+]);
 for (const name of names) {
   const pkg = JSON.parse(
     await readFile(join("node_modules", name, "package.json"), "utf8"),
   );
+  if (name === "@ipab/app-sdk") {
+    for (const field of [
+      "dependencies",
+      "optionalDependencies",
+      "peerDependencies",
+      "bundledDependencies",
+      "bundleDependencies",
+    ]) {
+      assert.equal(
+        Object.keys(pkg[field] ?? {}).length,
+        0,
+        `Layer 0 must have no runtime dependencies (${field})`,
+      );
+    }
+  }
   const optionalPeers = new Set(
     Object.entries(pkg.peerDependenciesMeta ?? {})
       .filter(([, meta]) => meta?.optional === true)

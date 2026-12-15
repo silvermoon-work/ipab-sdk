@@ -2,7 +2,7 @@
   "name": "@silvermoon-work/ipab-sdk",
   "version": "0.0.0",
   "private": true,
-  "description": "IPAB upper App SDK packages (@ipab/bundle-preview-ui, @ipab/mcp-apps-sdk, @ipab/open-sdk, @ipab/web-app-sdk).",
+  "description": "IPAB Layer 0 ABI and upper App SDK packages (@ipab/app-sdk, @ipab/bundle-preview-ui, @ipab/mcp-apps-sdk, @ipab/open-sdk, @ipab/web-app-sdk).",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -40,6 +40,7 @@
   },
   "devDependencies": {
     "@eslint/js": "catalog:",
+    "@ipab/app-sdk": "workspace:*",
     "@ipab/bundle-preview-ui": "workspace:*",
     "@ipab/mcp-apps-sdk": "workspace:*",
     "@ipab/open-sdk": "workspace:*",

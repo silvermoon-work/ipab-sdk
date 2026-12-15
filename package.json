@@ -40,6 +40,7 @@
   },
   "devDependencies": {
     "@eslint/js": "catalog:",
+    "@ipab/app-protocol": "catalog:",
     "@ipab/app-sdk": "workspace:*",
     "@ipab/bundle-preview-ui": "workspace:*",
     "@ipab/mcp-apps-sdk": "workspace:*",

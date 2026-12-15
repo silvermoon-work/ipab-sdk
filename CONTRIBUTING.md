@@ -43,18 +43,30 @@ exact-SHA `ci.yaml` and `release-validation.yaml` runs. Manual
 
 ### Layer 0 migration handoff
 
-The repository now owns five deliverables, including Layer 0 `@ipab/app-sdk`.
-Core `silvermoon-work/ipab` continues to consume the already-published
-`@ipab/app-sdk@0.1.0-rc.1`. Its source, ABI, and version are unchanged by this
-migration; there is no release authorization and the existing version must not
-be republished. Passing local checks does not prove that the published version
-originated in `silvermoon-work/ipab-sdk`.
+The repository owns five deliverables, including Layer 0 `@ipab/app-sdk`. The
+`0.1.0-rc.2` app SDK candidate reexports the canonical protocol from core's
+`@ipab/app-protocol@0.1.0-rc.0`, preserving old public exports and ABI/error
+behavior. Protocol ownership and this exact runtime dependency warrant the new
+candidate. There is no release authorization; never republish `0.1.0-rc.1`.
+
+The protocol candidate is currently unpublished. Normal frozen install and CI
+are blocked until it is published and a normal `pnpm install` can regenerate the
+lockfile from registry metadata. The existing lockfile deliberately has no
+invented protocol resolution or integrity; keep this change draft until that
+blocker is resolved. A copied-tree integration using the real packed protocol
+with temporary overrides (including the smoke consumer) may validate behavior,
+but is not proof of normal registry/frozen installation. Never persist local
+tarball, `file:`, `link:`, or cross-repository source dependencies.
 
 After the migration merges, and before the first separately authorized **new**
-version release, an npm administrator must change the `@ipab/app-sdk` Trusted
-Publisher in the npm backend from `silvermoon-work/ipab` to
-`silvermoon-work/ipab-sdk`, with workflow `publish-npm.yaml` and environment
-`npm`. Repository configuration alone does not make this backend change.
+version release, an npm administrator must verify the `@ipab/app-sdk` Trusted
+Publisher in the npm backend points to `silvermoon-work/ipab-sdk`, with workflow
+`publish-npm.yaml` and environment `npm`. Repository configuration alone does
+not make this backend change. The protocol publisher belongs to
+`silvermoon-work/ipab`, workflow `publish-npm.yaml`, environment `npm`; the app
+SDK publisher remains `silvermoon-work/ipab-sdk`. Release order is protocol,
+then the new app SDK, then upper SDKs/CLI as needed. Each step needs separate
+exact-version/SHA authorization and available registry dependencies.
 
 For that future release, authorize an exact new version and exact main SHA.
 Verify main ancestry, unique package/tag mapping, registry version absence and

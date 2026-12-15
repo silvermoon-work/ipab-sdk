@@ -9,6 +9,7 @@ allowBuilds:
   esbuild: true
 
 catalog:
+  "@ipab/app-protocol": 0.1.0-rc.0
   "@ipab/bundle": 0.1.0-rc.14
   "@ipab/bundle-builder": 0.1.0-rc.14
   "@ipab/cli": 0.1.0-rc.24

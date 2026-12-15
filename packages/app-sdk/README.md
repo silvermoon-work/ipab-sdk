@@ -1,9 +1,10 @@
 # @ipab/app-sdk
 
-`0.1.0-rc.1` is the existing published version. Node >=22.20.0 is required.
-Source ownership has moved to `silvermoon-work/ipab-sdk` without a source or ABI
-change. Core consumes that already-published version; this migration authorizes
-no release or republishing. See the repository's
+`0.1.0-rc.2` is the candidate for canonical protocol extraction; the ownership
+and runtime dependency change requires a new version. Node >=22.20.0 is
+required. It preserves the old public exports and ABI while depending exactly on
+`@ipab/app-protocol@0.1.0-rc.0` from core. This work authorizes no release or
+republishing of the existing `0.1.0-rc.1`. See the repository's
 [release handoff](../../CONTRIBUTING.md#layer-0-migration-handoff) before any
 separately authorized new-version release.
 
@@ -17,15 +18,24 @@ pnpm add @ipab/app-sdk
 
 ## Exports
 
-- `@ipab/app-sdk`: authoritative Layer 0 ABI types (`IpabAppContext`, `VfsNode`,
-  `DirEntry`, `OutputContent`, `IpabChannel`, `JsonRpcMessage`,
-  `OpenChannelOptions`, `IpabOpenSessionExtension`, `IpabRawBlockExtension`),
-  structured error class (`IpabAbiError`), constants (`IPAB_ABI_VERSION`,
-  `IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES`), context/extension guards
-  (`hasAppContext`, `getAppContext`, `hasOpenExtension`, `requireOpenExtension`,
-  `hasRawBlockExtension`, `requireRawBlockExtension`), and `readBoundedStream`.
+- `@ipab/app-sdk`: compatible reexports of canonical Layer 0 ABI types
+  (`IpabAppContext`, `VfsNode`, `DirEntry`, `OutputContent`, `IpabChannel`,
+  `JsonRpcMessage`, `OpenChannelOptions`, `IpabOpenSessionExtension`,
+  `IpabRawBlockExtension`), structured error class (`IpabAbiError`), constants
+  (`IPAB_ABI_VERSION`, `IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES`),
+  context/extension guards (`hasAppContext`, `getAppContext`,
+  `hasOpenExtension`, `requireOpenExtension`, `hasRawBlockExtension`,
+  `requireRawBlockExtension`), and `readBoundedStream`.
 - `@ipab/app-sdk/protocol`: shared IPC channel naming, payload validation, wire
-  frame guards, and kernel channel handler interfaces for IPAB runtime hosts.
+  frame guards, and kernel channel handler interfaces for IPAB runtime hosts,
+  reexported from `@ipab/app-protocol/protocol`, plus the shared `IpabAbiError`.
+
+The canonical protocol owns types, constants, validators, wire frames and the
+single error constructor. `IpabAbiError` is identical across both packages' root
+and `/protocol` entries, including errors thrown by SDK runtime helpers. Global
+context access/declarations, legacy adaptation, extension helpers and
+`readBoundedStream` remain SDK-owned. The five SDK deliverables and their
+internal workspace dependency edges are unchanged.
 
 ## Minimal Usage
 

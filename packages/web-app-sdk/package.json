@@ -46,7 +46,7 @@
     "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
   },
   "dependencies": {
-    "@ipab/app-sdk": "catalog:"
+    "@ipab/app-sdk": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "catalog:",

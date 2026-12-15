@@ -9,7 +9,6 @@ allowBuilds:
   esbuild: true
 
 catalog:
-  "@ipab/app-sdk": 0.1.0-rc.1
   "@ipab/bundle": 0.1.0-rc.14
   "@ipab/bundle-builder": 0.1.0-rc.14
   "@ipab/cli": 0.1.0-rc.24
@@ -41,7 +40,6 @@ minimumReleaseAgeExclude:
   - eslint@10.15.0
   - "@silvermoon-work/devtool.package-smoke@0.1.0"
   - "@silvermoon-work/devtool.publish-gate@0.2.0"
-  - "@ipab/app-sdk@0.1.0-rc.1"
   - "@ipab/bundle@0.1.0-rc.14"
   - "@ipab/bundle-builder@0.1.0-rc.14"
   - "@ipab/cli@0.1.0-rc.24"

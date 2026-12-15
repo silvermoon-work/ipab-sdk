@@ -44,7 +44,10 @@ checks in `CONTRIBUTING.md`.
   `./package.json`).
 - Never pass `--registry` to `pnpm` or `npm` locally; respect the configured
   registry.
-- The unpublished protocol blocks normal lockfile regeneration and CI. Preserve
-  the existing truthful lockfile until the registry dependency exists; never
+- The unavailable protocol candidate `0.1.0-rc.0` blocks normal lockfile
+  regeneration and CI. The package name already has bootstrap placeholders
+  `0.0.0-stage` and `0.0.0`; those do not satisfy the dependency or prove
+  Publisher configuration. Do not overwrite or fall back to them. Preserve the
+  existing truthful lockfile until the registry dependency exists; never
   fabricate a resolution/integrity or commit local tarball overrides. Explicitly
   authorized copied-tree tarball integration is not a registry/frozen success.

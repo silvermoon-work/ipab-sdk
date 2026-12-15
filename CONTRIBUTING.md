@@ -49,14 +49,20 @@ The repository owns five deliverables, including Layer 0 `@ipab/app-sdk`. The
 behavior. Protocol ownership and this exact runtime dependency warrant the new
 candidate. There is no release authorization; never republish `0.1.0-rc.1`.
 
-The protocol candidate is currently unpublished. Normal frozen install and CI
-are blocked until it is published and a normal `pnpm install` can regenerate the
-lockfile from registry metadata. The existing lockfile deliberately has no
-invented protocol resolution or integrity; keep this change draft until that
-blocker is resolved. A copied-tree integration using the real packed protocol
-with temporary overrides (including the smoke consumer) may validate behavior,
-but is not proof of normal registry/frozen installation. Never persist local
-tarball, `file:`, `link:`, or cross-repository source dependencies.
+The protocol candidate `0.1.0-rc.0` is currently unpublished, not the package
+name itself: registry now lists bootstrap placeholders `0.0.0-stage`
+(2026-12-15T15:49:00.764Z) and `0.0.0` (2026-12-15T15:52:08.207Z), with `latest`
+pointing to `0.0.0`. The initial package 404 is historical. Placeholders are not
+the required protocol implementation and do not establish Publisher
+configuration or release authorization; never overwrite or silently use them.
+Normal frozen install and CI are blocked until it is published and a normal
+`pnpm install` can regenerate the lockfile from registry metadata. The existing
+lockfile deliberately has no invented protocol resolution or integrity; keep
+this change draft until that blocker is resolved. A copied-tree integration
+using the real packed protocol with temporary overrides (including the smoke
+consumer) may validate behavior, but is not proof of normal registry/frozen
+installation. Never persist local tarball, `file:`, `link:`, or cross-repository
+source dependencies.
 
 After the migration merges, and before the first separately authorized **new**
 version release, an npm administrator must verify the `@ipab/app-sdk` Trusted

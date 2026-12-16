@@ -186,9 +186,12 @@ catalogs:
     '@eslint/js':
       specifier: 10.0.1
       version: 10.0.1
+    '@ipab/app-protocol':
+      specifier: 0.1.0-rc.0
+      version: 0.1.0-rc.0
     '@ipab/bundle':
-      specifier: 0.1.0-rc.14
-      version: 0.1.0-rc.14
+      specifier: 0.1.0-rc.15
+      version: 0.1.0-rc.15
     '@modelcontextprotocol/sdk':
       specifier: 1.32.2
       version: 1.32.2
@@ -257,6 +260,9 @@ importers:
       '@eslint/js':
         specifier: 'catalog:'
         version: 10.0.1(eslint@10.15.0(supports-color@10.2.2))
+      '@ipab/app-protocol':
+        specifier: 'catalog:'
+        version: 0.1.0-rc.0
       '@ipab/app-sdk':
         specifier: workspace:*
         version: link:packages/app-sdk
@@ -319,6 +325,10 @@ importers:
         version: 4.6.7
 
   packages/app-sdk:
+    dependencies:
+      '@ipab/app-protocol':
+        specifier: 'catalog:'
+        version: 0.1.0-rc.0
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -395,7 +405,7 @@ importers:
         version: link:../app-sdk
       '@ipab/bundle':
         specifier: 'catalog:'
-        version: 0.1.0-rc.14(supports-color@10.2.2)
+        version: 0.1.0-rc.15(supports-color@10.2.2)
       '@ipab/mcp-apps-sdk':
         specifier: workspace:*
         version: link:../mcp-apps-sdk
@@ -609,12 +619,16 @@ packages:
     resolution: {integrity: sha512-bV0Tgo9K4hfPCek+aMAn81RppFKv2ySDQeMoSZuvTASywNTnVJCArCZE2FWqpvIatKu7VMRLWlR1EazvVhDyhQ==}
     engines: {node: '>=18.18'}
 
-  '@ipab/bundle@0.1.0-rc.14':
-    resolution: {integrity: sha512-Jxd4xIYQ5N/5NydP2FBPrx3gUNQF1l5snssFJAtpvM7sz1oL4WMW12+2twmbBXZJ33ycvFoleIoeMC3VeMak0A==}
+  '@ipab/app-protocol@0.1.0-rc.0':
+    resolution: {integrity: sha512-LkNItMyyuSxfsEZ5HyACAtwBqO/A5O5M/ZneVsrjm33DO7abGO4RFGBeeyqeLIh0/6i6mCMk8n3Jh4/Gl43vdw==}
     engines: {node: '>=22.20.0'}
 
-  '@ipab/ipfs-store@0.1.0-rc.9':
-    resolution: {integrity: sha512-I1w6yTQUarNebgvpLn6hNDYDtrwQ0IAk+O6E/AwvuNOllRfv19LP7Pq8pOXRSESPO/Nzq4+Mlb0jiREUP9DpZA==}
+  '@ipab/bundle@0.1.0-rc.15':
+    resolution: {integrity: sha512-V7/+AJM/4Dzt2dVsB46/TrLNDeyVr8sMx3Y3Qbto4097wvfuirTogmGKzc+NLMJN7SVXDElHhp3O0U8RP2QeCA==}
+    engines: {node: '>=22.20.0'}
+
+  '@ipab/ipfs-store@0.1.0-rc.10':
+    resolution: {integrity: sha512-NGo0N8H5xYJxrWSHsU7QqRrHn8qRl89/Q3tube80ubDcpbSwASA6Y2s1X/mECXIFyA+VpFPe6Z3ktYNmvWmfoQ==}
     engines: {node: '>=22.20.0'}
 
   '@ipld/dag-cbor@10.0.2':
@@ -800,7 +814,6 @@ packages:
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [arm64]
     os: [linux]
-    libc: [glibc]
 
   '@rolldown/binding-linux-arm64-musl@1.4.0':
     resolution: {integrity: sha512-m82cq/8eVjEwNHiqY50PWlMUH7H41PJVuj4B5i6oHjRLvst5uelqfE4ssd+pOcRW0bFn4cyzZ50gXimZghlwSg==}
@@ -1759,21 +1772,18 @@ packages:
     engines: {node: '>= 12.0.0'}
     cpu: [arm64]
     os: [linux]
-    libc: [musl]
 
   lightningcss-linux-x64-gnu@1.33.0:
     resolution: {integrity: sha512-ar+Ju7LmcN0Jo4FpL4hpFybwNG9/3A/Br5KW2n2jyODg3MEZXaDYADdemoNS+BDNfMgKvylJLj4S5tyRActuAg==}
     engines: {node: '>= 12.0.0'}
     cpu: [x64]
     os: [linux]
-    libc: [glibc]
 
   lightningcss-linux-x64-musl@1.33.0:
     resolution: {integrity: sha512-RYiYbkokw0trfKqqzfF55lginwEPrD3OJDfTuJzFs1MK6iFnDenaz1fqLLtX4ITG3OktJQXOeTaw1awrBAlZPw==}
     engines: {node: '>= 12.0.0'}
     cpu: [x64]
     os: [linux]
-    libc: [musl]
 
   lightningcss-win32-arm64-msvc@1.33.0:
     resolution: {integrity: sha512-1K+MPfLSFVpphzpdbfkhlWk6wBrTObBzS2T6db10PNOZgR9GoVsAWzwNyuhUYYbTp23j+4RrncfujZ4uAzXvwA==}
@@ -2828,9 +2838,11 @@ snapshots:
 
   '@humanwhocodes/retry@0.4.3': {}
 
-  '@ipab/bundle@0.1.0-rc.14(supports-color@10.2.2)':
+  '@ipab/app-protocol@0.1.0-rc.0': {}
+
+  '@ipab/bundle@0.1.0-rc.15(supports-color@10.2.2)':
     dependencies:
-      '@ipab/ipfs-store': 0.1.0-rc.9(supports-color@10.2.2)
+      '@ipab/ipfs-store': 0.1.0-rc.10(supports-color@10.2.2)
       '@ipld/dag-cbor': 10.0.2
       ajv: 8.20.0
       multiformats: 14.0.5
@@ -2840,7 +2852,7 @@ snapshots:
       - encoding
       - supports-color
 
-  '@ipab/ipfs-store@0.1.0-rc.9(supports-color@10.2.2)':
+  '@ipab/ipfs-store@0.1.0-rc.10(supports-color@10.2.2)':
     dependencies:
       '@helia/block-brokers': 5.2.4
       '@helia/http': 3.0.4

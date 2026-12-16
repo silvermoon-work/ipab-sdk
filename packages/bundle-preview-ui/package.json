@@ -1,6 +1,6 @@
 {
   "name": "@ipab/bundle-preview-ui",
-  "version": "0.1.0",
+  "version": "0.1.0-rc.0",
   "private": false,
   "description": "Framework-agnostic Web Component and React wrapper for rendering IPAB Bundle preview snapshots.",
   "type": "module",

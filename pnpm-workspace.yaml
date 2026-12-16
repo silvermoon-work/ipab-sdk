@@ -10,10 +10,10 @@ allowBuilds:
 
 catalog:
   "@ipab/app-protocol": 0.1.0-rc.0
-  "@ipab/bundle": 0.1.0-rc.14
-  "@ipab/bundle-builder": 0.1.0-rc.14
-  "@ipab/cli": 0.1.0-rc.24
-  "@ipab/ipfs-store": 0.1.0-rc.9
+  "@ipab/bundle": 0.1.0-rc.15
+  "@ipab/bundle-builder": 0.1.0-rc.15
+  "@ipab/cli": 0.1.0-rc.25
+  "@ipab/ipfs-store": 0.1.0-rc.10
   "@modelcontextprotocol/sdk": 1.32.2
   zod: 4.6.7
   react: 19.3.1
@@ -41,9 +41,10 @@ minimumReleaseAgeExclude:
   - eslint@10.15.0
   - "@silvermoon-work/devtool.package-smoke@0.1.0"
   - "@silvermoon-work/devtool.publish-gate@0.2.0"
-  - "@ipab/bundle@0.1.0-rc.14"
-  - "@ipab/bundle-builder@0.1.0-rc.14"
-  - "@ipab/cli@0.1.0-rc.24"
-  - "@ipab/ipfs-store@0.1.0-rc.9"
+  - "@ipab/app-protocol@0.1.0-rc.0"
+  - "@ipab/bundle@0.1.0-rc.15"
+  - "@ipab/bundle-builder@0.1.0-rc.15"
+  - "@ipab/cli@0.1.0-rc.25"
+  - "@ipab/ipfs-store@0.1.0-rc.10"
 patchedDependencies:
   "@silvermoon-work/devtool.package-smoke@0.1.0": patches/@silvermoon-work__devtool.package-smoke@0.1.0.patch

@@ -114,6 +114,14 @@ export {
   type EmbeddedViewWindowLike,
 } from "./embedded-view-host.js";
 import type { McpAppIpabHostExtension } from "./embedded-session-types.js";
+import {
+  isRecord,
+  McpAppRpcError,
+  ViewContext,
+  viewContexts,
+} from "./view-context.js";
+export { McpAppRpcError };
+const viewBrand = Symbol("McpAppViewClient");
 
 export const MCP_APPS_PROTOCOL_VERSION = "2026-01-26" as const;
 
@@ -131,6 +139,7 @@ export interface McpAppContainerDimensions {
 export interface McpAppHostContext {
   readonly theme?: string;
   readonly displayMode?: string;
+  readonly availableDisplayModes?: readonly string[];
   readonly containerDimensions?: McpAppContainerDimensions;
   readonly ipab?: McpAppIpabHostExtension;
   readonly styles?: Record<string, unknown>;
@@ -211,6 +220,7 @@ export interface ConnectMcpAppViewOptions {
   readonly window?: McpAppWindowLike;
   readonly document?: McpAppDocumentLike;
   readonly onToolInput?: (params: Record<string, unknown>) => void;
+  readonly onToolInputPartial?: (params: Record<string, unknown>) => void;
   readonly onToolResult?: (params: Record<string, unknown>) => void;
   readonly onToolCancelled?: (params: Record<string, unknown>) => void;
   readonly onHostContextChanged?: (params: McpAppHostContext) => void;
@@ -218,6 +228,7 @@ export interface ConnectMcpAppViewOptions {
 }
 
 export interface McpAppViewClient {
+  readonly [viewBrand]: true;
   readonly hostContext: McpAppHostContext;
   readonly hostCapabilities: McpAppHostCapabilities;
   readonly closed: boolean;
@@ -247,62 +258,10 @@ export interface McpAppViewClient {
   close(): void;
 }
 
-export class McpAppRpcError extends Error {
-  readonly code: number;
-  readonly data?: unknown;
-
-  constructor(code: number, message: string, data?: unknown) {
-    super(message);
-    this.name = "McpAppRpcError";
-    this.code = code;
-    if (data !== undefined) {
-      this.data = data;
-    }
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function computeBacktickFence(text: string): string {
-  let maxRun = 0;
-  let currentRun = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    if (text.charCodeAt(i) === 96) {
-      currentRun += 1;
-      if (currentRun > maxRun) {
-        maxRun = currentRun;
-      }
-    } else {
-      currentRun = 0;
-    }
-  }
-  return "`".repeat(Math.max(3, maxRun + 1));
-}
-
-function formatJsonCodeBlock(jsonText: string): string {
-  const fence = computeBacktickFence(jsonText);
-  return `${fence}json\n${jsonText}\n${fence}`;
-}
-
-interface NormalizedModelContext {
-  readonly payload: Record<string, unknown>;
-  readonly key: string | null;
-}
-
 interface PendingRequest {
   readonly resolve: (result: unknown) => void;
   readonly reject: (error: Error) => void;
   readonly timer: ReturnType<typeof setTimeout>;
-}
-
-interface DebouncedContextState {
-  timer: ReturnType<typeof setTimeout>;
-  readonly waiters: Array<{
-    readonly resolve: () => void;
-    readonly reject: (error: Error) => void;
-  }>;
 }
 
 export async function connectMcpAppView(
@@ -326,8 +285,8 @@ export async function connectMcpAppView(
   let isClosed = false;
   let hostContext: McpAppHostContext = {};
   let hostCapabilities: McpAppHostCapabilities = {};
-  let lastSentContextKey: string | null = null;
-  let pendingContext: DebouncedContextState | undefined;
+  const context = new ViewContext(sendRequest);
+  let closing = false;
   const pending = new Map<number | string, PendingRequest>();
   const activePollers = new Set<() => void>();
 
@@ -340,7 +299,7 @@ export async function connectMcpAppView(
     params: Record<string, unknown>,
     timeoutMs = defaultTimeoutMs,
   ): Promise<unknown> {
-    if (isClosed) {
+    if (isClosed || closing) {
       return Promise.reject(new Error("MCP App view is closed"));
     }
     const id = nextId++;
@@ -354,24 +313,21 @@ export async function connectMcpAppView(
         );
       }, timeoutMs);
       pending.set(id, { resolve, reject, timer });
-      post({ jsonrpc: "2.0", id, method, params });
+      try {
+        post({ jsonrpc: "2.0", id, method, params });
+      } catch (error) {
+        clearTimeout(timer);
+        pending.delete(id);
+        reject(
+          error instanceof Error ? error : new Error("Failed to post request"),
+        );
+      }
     });
   }
 
-  function clearPendingDebounce(reason: Error): void {
-    if (!pendingContext) return;
-    clearTimeout(pendingContext.timer);
-    const waiters = pendingContext.waiters;
-    pendingContext = undefined;
-    for (const waiter of waiters) {
-      waiter.reject(reason);
-    }
-  }
-
-  function cleanup(reason: Error): void {
-    if (isClosed) return;
-    isClosed = true;
-    clearPendingDebounce(reason);
+  function freeze(reason: Error): void {
+    closing = true;
+    context.stop(reason);
     for (const stopPoller of [...activePollers]) {
       stopPoller();
     }
@@ -381,11 +337,18 @@ export async function connectMcpAppView(
       entry.reject(reason);
       pending.delete(id);
     }
+  }
+
+  function cleanup(reason: Error): void {
+    if (isClosed) return;
+    isClosed = true;
+    freeze(reason);
+    context.dispose();
     win.removeEventListener("message", onMessage);
   }
 
   function onMessage(event: McpAppMessageEventLike): void {
-    if (event.source !== win.parent) return;
+    if (closing || event.source !== win.parent) return;
     const data = event.data;
     if (!isRecord(data) || data["jsonrpc"] !== "2.0") return;
 
@@ -400,7 +363,9 @@ export async function connectMcpAppView(
       pending.delete(id);
       clearTimeout(entry.timer);
       const rpcError = data["error"];
-      if (isRecord(rpcError)) {
+      if ("error" in data && (!isRecord(rpcError) || "result" in data)) {
+        entry.reject(new Error("Invalid JSON-RPC response"));
+      } else if (isRecord(rpcError)) {
         const code =
           typeof rpcError["code"] === "number" ? rpcError["code"] : -32603;
         const message =
@@ -418,21 +383,38 @@ export async function connectMcpAppView(
     const params = isRecord(data["params"]) ? data["params"] : {};
 
     if (hasId) {
-      if (method === "ui/resource-teardown") {
-        const id = data["id"];
+      const id = data["id"];
+      if (typeof id !== "number" && typeof id !== "string") return;
+      if (method === "ping") {
+        post({ jsonrpc: "2.0", id, result: {} });
+      } else if (method === "ui/resource-teardown") {
+        const reason = new Error("MCP App view torn down");
+        freeze(reason);
+        const children = context.teardown(
+          typeof params["reason"] === "string" ? params["reason"] : undefined,
+        );
         try {
           options.onTeardown?.(params);
         } catch {
           // Teardown acknowledgement must still be sent.
-        } finally {
-          post({ jsonrpc: "2.0", id, result: {} });
-          cleanup(new Error("MCP App view torn down"));
         }
+        void children.then(() => {
+          try {
+            post({ jsonrpc: "2.0", id, result: {} });
+          } catch {
+            // The parent may have already removed this frame.
+          } finally {
+            cleanup(reason);
+          }
+        });
       }
       return;
     }
 
     switch (method) {
+      case "ui/notifications/tool-input-partial":
+        options.onToolInputPartial?.(params);
+        break;
       case "ui/notifications/tool-input":
         options.onToolInput?.(params);
         break;
@@ -509,161 +491,8 @@ export async function connectMcpAppView(
     return isRecord(result) ? result : {};
   }
 
-  function normalizeModelContext(
-    params: McpAppModelContextParams | null,
-  ): NormalizedModelContext {
-    if (params === null) {
-      return { payload: { content: [] }, key: null };
-    }
-    const nonEmptyTexts: string[] = [];
-    if (params.content !== undefined) {
-      for (const item of params.content) {
-        if (item.text.length > 0) {
-          nonEmptyTexts.push(item.text);
-        }
-      }
-    }
-    if (nonEmptyTexts.length === 0 && params.structuredContent === undefined) {
-      return { payload: { content: [] }, key: null };
-    }
-    const jsonPart =
-      params.structuredContent !== undefined
-        ? formatJsonCodeBlock(JSON.stringify(params.structuredContent, null, 2))
-        : undefined;
-    const texts =
-      jsonPart === undefined
-        ? nonEmptyTexts
-        : nonEmptyTexts.length === 1
-          ? [`${nonEmptyTexts[0]!}\n\n${jsonPart}`]
-          : [...nonEmptyTexts, jsonPart];
-    const payload: Record<string, unknown> = {
-      content: texts.map((text) => ({ type: "text", text })),
-    };
-    return { payload, key: JSON.stringify(payload) };
-  }
-
-  async function sendNormalizedModelContextNow(
-    normalized: NormalizedModelContext,
-    timeoutMs?: number,
-  ): Promise<void> {
-    await sendRequest("ui/update-model-context", normalized.payload, timeoutMs);
-    lastSentContextKey = normalized.key;
-  }
-
-  function settleContextWaiters(
-    waiters: DebouncedContextState["waiters"],
-    promise: Promise<void>,
-  ): void {
-    promise.then(
-      () => {
-        for (const waiter of waiters) waiter.resolve();
-      },
-      (error: unknown) => {
-        const normalizedError =
-          error instanceof Error
-            ? error
-            : new Error("Failed to update model context");
-        for (const waiter of waiters) {
-          waiter.reject(normalizedError);
-        }
-      },
-    );
-  }
-
-  function scheduleModelContext(
-    params: McpAppModelContextParams | null,
-    scheduleOptions?: { readonly debounceMs?: number },
-  ): Promise<void> {
-    if (isClosed) {
-      return Promise.reject(new Error("MCP App view is closed"));
-    }
-    let normalized: NormalizedModelContext;
-    try {
-      normalized = normalizeModelContext(params);
-    } catch (error) {
-      return Promise.reject(
-        error instanceof Error
-          ? error
-          : new Error("Failed to normalize model context"),
-      );
-    }
-    if (
-      normalized.key !== null &&
-      normalized.key === lastSentContextKey &&
-      !pendingContext
-    ) {
-      return Promise.resolve();
-    }
-    const debounceMs = scheduleOptions?.debounceMs ?? defaultDebounceMs;
-    const existingWaiters = pendingContext ? pendingContext.waiters : [];
-    if (pendingContext) {
-      clearTimeout(pendingContext.timer);
-      pendingContext = undefined;
-    }
-    return new Promise<void>((resolve, reject) => {
-      const waiters = [...existingWaiters, { resolve, reject }];
-      const timer = setTimeout(() => {
-        const current = pendingContext!;
-        pendingContext = undefined;
-        settleContextWaiters(
-          current.waiters,
-          sendNormalizedModelContextNow(normalized),
-        );
-      }, debounceMs);
-      pendingContext = { timer, waiters };
-    });
-  }
-
-  function updateModelContext(
-    params: McpAppModelContextParams | null,
-    callOptions?: { readonly timeoutMs?: number; readonly debounceMs?: number },
-  ): Promise<void> {
-    if (callOptions?.debounceMs !== undefined) {
-      return scheduleModelContext(params, {
-        debounceMs: callOptions.debounceMs,
-      });
-    }
-    let normalized: NormalizedModelContext;
-    try {
-      normalized = normalizeModelContext(params);
-    } catch (error) {
-      return Promise.reject(
-        error instanceof Error
-          ? error
-          : new Error("Failed to normalize model context"),
-      );
-    }
-    const pendingWaiters = pendingContext?.waiters;
-    if (pendingContext) {
-      clearTimeout(pendingContext.timer);
-      pendingContext = undefined;
-    }
-    const request = sendNormalizedModelContextNow(
-      normalized,
-      callOptions?.timeoutMs,
-    );
-    if (pendingWaiters) {
-      settleContextWaiters(pendingWaiters, request);
-    }
-    return request;
-  }
-
-  async function sendMessage(
-    text: string,
-    callOptions?: { readonly timeoutMs?: number },
-  ): Promise<void> {
-    await sendRequest(
-      "ui/message",
-      {
-        role: "user",
-        content: [{ type: "text", text }],
-      },
-      callOptions?.timeoutMs,
-    );
-  }
-
   function notifySizeChanged(params: McpAppSizeChangedParams): void {
-    if (isClosed) return;
+    if (closing) return;
     const payload: Record<string, unknown> = {
       ...(params.width !== undefined ? { width: params.width } : {}),
       ...(params.height !== undefined ? { height: params.height } : {}),
@@ -740,7 +569,7 @@ export async function connectMcpAppView(
       activePollers.delete(stop);
     };
 
-    if (!isClosed) {
+    if (!closing) {
       doc?.addEventListener("visibilitychange", onVisibilityChange);
       activePollers.add(stop);
       scheduleNext();
@@ -754,7 +583,8 @@ export async function connectMcpAppView(
     };
   }
 
-  return {
+  const client: McpAppViewClient = {
+    [viewBrand]: true,
     get hostContext() {
       return hostContext;
     },
@@ -762,18 +592,26 @@ export async function connectMcpAppView(
       return hostCapabilities;
     },
     get closed() {
-      return isClosed;
+      return closing;
     },
     callTool,
     readResource,
-    updateModelContext,
-    scheduleModelContext,
-    sendMessage,
+    updateModelContext: (params, options) =>
+      context.update(params, options?.timeoutMs, options?.debounceMs),
+    scheduleModelContext: (params, options) =>
+      context.update(
+        params,
+        undefined,
+        options?.debounceMs ?? defaultDebounceMs,
+      ),
+    sendMessage: (text, options) => context.message(text, options?.timeoutMs),
     notifySizeChanged,
     startPolling,
     close() {
       cleanup(new Error("MCP App view closed"));
     },
   };
+  viewContexts.set(client, context);
+  return client;
 }
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";

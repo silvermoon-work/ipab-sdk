@@ -139,6 +139,73 @@ describe(
       expect(runtime).not.toMatch(/(?:from|import\s*\()\s*["']zod["']/);
     });
 
+    it("answers parent ping and routes only partial notifications to the partial handler", async () => {
+      const harness = createViewHarness();
+      harness.setResponder((msg) =>
+        msg["method"] === "ui/initialize"
+          ? { result: { hostCapabilities: {} } }
+          : undefined,
+      );
+      const onToolInputPartial = vi.fn();
+      const onToolInput = vi.fn();
+      const client = await connectMcpAppView({
+        appInfo: { name: "view", version: "1" },
+        window: harness.win,
+        onToolInputPartial,
+        onToolInput,
+      });
+      const ping = { jsonrpc: "2.0", id: 0, method: "ping" };
+      const params = { arguments: { key: "partial" } };
+      const partial = {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-input-partial",
+        params,
+      };
+      const start = harness.posted.length;
+      harness.dispatchFromForeign(ping);
+      harness.dispatchFromForeign(partial);
+      harness.dispatchFromParent(ping);
+      harness.dispatchFromParent(partial);
+      expect(harness.posted.slice(start).map((p) => p.message)).toEqual([
+        { jsonrpc: "2.0", id: 0, result: {} },
+      ]);
+      expect(onToolInputPartial).toHaveBeenCalledExactlyOnceWith(params);
+      expect(onToolInput).not.toHaveBeenCalled();
+      client.close();
+    });
+
+    it("flushes queued own context before chat and treats isError as RPC failure", async () => {
+      vi.useFakeTimers();
+      const harness = createViewHarness();
+      harness.setResponder((msg) =>
+        msg["method"] === "ui/message"
+          ? { result: { isError: true } }
+          : { result: {} },
+      );
+      const client = await connectMcpAppView({
+        appInfo: { name: "view", version: "1" },
+        window: harness.win,
+      });
+      const start = harness.posted.length;
+      const scheduled = client.scheduleModelContext(
+        { structuredContent: { v: 1 } },
+        { debounceMs: 500 },
+      );
+      const sent = client.sendMessage("ask");
+      const settled = Promise.allSettled([scheduled, sent]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(
+        harness.posted.slice(start).map((p) => p.message["method"]),
+      ).toEqual(["ui/update-model-context", "ui/message"]);
+      expect((await settled).map((r) => r.status)).toEqual([
+        "fulfilled",
+        "rejected",
+      ]);
+      await expect(sent).rejects.toBeInstanceOf(McpAppRpcError);
+      await expect(sent).rejects.toMatchObject({ code: -32000 });
+      client.close();
+    });
+
     it("throws when browser window is unavailable", async () => {
       await expect(
         connectMcpAppView({
@@ -336,6 +403,9 @@ describe(
       });
 
       expect(onTeardown).toHaveBeenCalledWith({ reason: "host-unmount" });
+      await vi.waitFor(() => {
+        expect(client.closed).toBe(true);
+      });
       expect(harness.posted.at(-1)?.message).toEqual({
         jsonrpc: "2.0",
         id: "td-1",
@@ -686,7 +756,7 @@ describe(
       });
     });
 
-    it("TC-04: formats structuredContent-only, empty object, empty text + structuredContent, and all-undefined properties", async () => {
+    it("TC-04: formats structuredContent-only, empty object and empty text + structuredContent; rejects non-JSON values", async () => {
       const { client, getContextParams } = await connectContextClient();
       await client.updateModelContext({
         structuredContent: { step: 2, active: true, note: null },
@@ -696,12 +766,14 @@ describe(
         content: [{ type: "text", text: "" }],
         structuredContent: { id: 1 },
       });
-      await client.updateModelContext({
-        structuredContent: { a: undefined },
-      });
+      await expect(
+        client.updateModelContext({
+          structuredContent: { a: undefined },
+        }),
+      ).rejects.toBeInstanceOf(TypeError);
 
       const sent = getContextParams();
-      expect(sent).toHaveLength(4);
+      expect(sent).toHaveLength(3);
       for (const params of sent) {
         expect("structuredContent" in params).toBe(false);
       }
@@ -718,9 +790,6 @@ describe(
       });
       expect(sent[2]).toEqual({
         content: [{ type: "text", text: '```json\n{\n  "id": 1\n}\n```' }],
-      });
-      expect(sent[3]).toEqual({
-        content: [{ type: "text", text: "```json\n{}\n```" }],
       });
     });
 

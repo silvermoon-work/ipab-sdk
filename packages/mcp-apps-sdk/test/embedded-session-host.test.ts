@@ -10,7 +10,11 @@ import {
   EMBEDDED_VIEW_PROTOCOL as INDEX_LEGACY_PROTOCOL,
 } from "../src/index.js";
 import {
+  connectMcpAppView,
   createEmbeddedSessionHostBridge,
+  McpAppRpcError,
+  type CreateEmbeddedSessionHostBridgeOptions,
+  type McpAppViewClient,
   DEFAULT_EMBED_AUTO_HEIGHT_SIZING,
   DEFAULT_EMBED_CONTROL_PARAMS,
   DEFAULT_EMBED_LIMITS_CONFIG,
@@ -357,9 +361,1090 @@ async function flushMicrotasks(rounds = 6): Promise<void> {
   }
 }
 
+type Wire = Record<string, unknown>;
+const views = new Set<McpAppViewClient>();
+const context = (...texts: string[]) => ({
+  content: texts.map((text) => ({ type: "text" as const, text })),
+});
+const chat = (text: string) => ({ role: "user", ...context(text) });
+const update = "ui/update-model-context";
+const message = "ui/message";
+const teardown = "ui/resource-teardown";
+
+async function connectOuter(frame?: MockBridgeEnv) {
+  const env = createBridgeEnv();
+  const sent: Wire[] = [];
+  const receive = (data: unknown) => {
+    env.dispatchMessage(parent, data);
+  };
+  const reply = (response: Wire = { result: {} }, request = sent.at(-1)) => {
+    receive({ jsonrpc: "2.0", id: request?.["id"], ...response });
+  };
+  if (frame) {
+    const post = frame.childWindow.postMessage.bind(frame.childWindow);
+    vi.spyOn(frame.childWindow, "postMessage").mockImplementation(
+      (data, origin) => {
+        post(data, origin);
+        queueMicrotask(() => {
+          receive(data);
+        });
+      },
+    );
+  }
+  const parent = {
+    postMessage(data: unknown) {
+      const request = data as Wire;
+      sent.push(request);
+      if (frame) frame.dispatchChildMessage(data);
+      else if (request["method"] === "ui/initialize") {
+        queueMicrotask(() => {
+          reply(
+            {
+              result: {
+                protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+                hostCapabilities: {},
+                hostContext: {},
+              },
+            },
+            request,
+          );
+        });
+      }
+    },
+  };
+  const view = await connectMcpAppView({
+    appInfo: { name: "outer", version: "1" },
+    requestTimeoutMs: 100,
+    window: { ...env.win, parent },
+  });
+  views.add(view);
+  sent.length = 0;
+  return { view, sent, receive, reply };
+}
+
+function mount(
+  parentView: McpAppViewClient,
+  embedId = "A",
+  options: Partial<
+    Extract<
+      CreateEmbeddedSessionHostBridgeOptions,
+      { handle: EmbedMcpAppSessionHandle }
+    >
+  > = {},
+) {
+  const env = createBridgeEnv();
+  const transport = options.transport ?? createIdleTransport();
+  const bridge = createEmbeddedSessionHostBridge({
+    handle: makeMcpHandle({ embedId }),
+    parentView,
+    transport,
+    window: env.win,
+    document: env.doc,
+    container: env.container,
+    iframe: env.iframe,
+    ...options,
+  });
+  const request = (id: unknown, method: string, params: unknown = {}) => {
+    env.dispatchChildMessage({ jsonrpc: "2.0", id, method, params });
+  };
+  const response = (id: unknown) =>
+    env.postedToChild.find(({ message: m }) => m["id"] === id)?.message;
+  const notifications = (method: string) =>
+    env.postedToChild
+      .map(({ message: m }) => m)
+      .filter((m) => m["method"] === method);
+  const ready = () => {
+    request("init", "ui/initialize");
+  };
+  return { env, bridge, transport, request, response, notifications, ready };
+}
+
+function released(env: MockBridgeEnv) {
+  expect(env.getListenerCounts()).toEqual({
+    message: 0,
+    csp: 0,
+    load: 0,
+    error: 0,
+    media: 0,
+    resizeObserversConnected: 0,
+  });
+  const count = env.postedToChild.length;
+  env.dispatchChildMessage({ jsonrpc: "2.0", id: 77, method: "ui/initialize" });
+  expect(env.postedToChild).toHaveLength(count);
+}
+
 afterEach(() => {
+  for (const view of views) view.close();
+  views.clear();
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+describe("Embedded subtree wire", { tags: ["unit"] }, () => {
+  it("never acknowledges an authorized chat on isError, malformed result or timeout", async () => {
+    vi.useFakeTimers();
+    const h = await connectOuter();
+    const a = mount(h.view, "A", { allowMessages: true });
+    a.ready();
+    for (const [id, code] of [
+      [1, -32000],
+      [2, -32603],
+      [3, -32603],
+    ] as const) {
+      a.request(id, message, chat("once"));
+      await flushMicrotasks();
+      expect(h.sent).toHaveLength(id);
+      expect(h.sent.at(-1)).toMatchObject({
+        method: message,
+        params: chat("once"),
+      });
+      expect(a.response(id)).toBeUndefined();
+      if (id === 3) await vi.advanceTimersByTimeAsync(101);
+      else h.reply({ result: id === 1 ? { isError: true } : null });
+      await flushMicrotasks(16);
+      expect(a.response(id)).toMatchObject({ error: { code } });
+    }
+    expect(a.transport.rpc).not.toHaveBeenCalled();
+  });
+  it("builds a queued child write from confirmed slots, not rejected predecessors", async () => {
+    const h = await connectOuter();
+    const a = mount(h.view);
+    a.ready();
+    const b = mount(h.view, "B");
+    b.ready();
+    a.request(1, update, context("confirmed"));
+    await flushMicrotasks();
+    h.reply();
+    await flushMicrotasks(16);
+    a.request(2, update, context("denied"));
+    b.request(3, update, context("next"));
+    await flushMicrotasks();
+    expect(h.sent).toHaveLength(2);
+    h.reply({ error: { code: -32000, message: "denied" } });
+    await flushMicrotasks(16);
+    expect(h.sent[2]?.["params"]).toEqual(context("confirmed", "next"));
+    h.reply();
+    await flushMicrotasks(16);
+    expect(b.response(3)).toMatchObject({ result: {} });
+  });
+  it("requires a live branded parent before any mount side effect", async () => {
+    const env = createBridgeEnv();
+    const transport = createIdleTransport();
+    const params = {
+      handle: makeMcpHandle(),
+      window: env.win,
+      iframe: env.iframe,
+      transport,
+    };
+    expectTypeOf<
+      typeof params
+    >().not.toExtend<CreateEmbeddedSessionHostBridgeOptions>();
+    const { view } = await connectOuter();
+    const fake = { ...view };
+    view.close();
+    for (const parentView of [undefined, fake, view]) {
+      expect(() =>
+        createEmbeddedSessionHostBridge({
+          ...params,
+          parentView,
+        } as CreateEmbeddedSessionHostBridgeOptions),
+      ).toThrow(TypeError);
+      expect(env.iframe.src).toBe("");
+      expect(transport.events).not.toHaveBeenCalled();
+      released(env);
+    }
+  });
+
+  it("composes a real nested view in registration order, independently per client and embed", async () => {
+    const h = await connectOuter();
+    const a = mount(h.view);
+    const b = mount(h.view, "B");
+    const child = await connectOuter(a.env);
+    const g = mount(child.view, "G");
+    const other = await connectOuter();
+    const separate = mount(other.view);
+    separate.ready();
+    b.ready();
+    g.ready();
+    const write = async (texts: string[]) => {
+      await flushMicrotasks(20);
+      expect(h.sent.at(-1)).toMatchObject({
+        method: update,
+        params: context(...texts),
+      });
+      h.reply();
+      await flushMicrotasks(20);
+    };
+    const own = h.view.updateModelContext(context("H"));
+    await write(["H"]);
+    await own;
+    b.request(1, update, context("B"));
+    await write(["H", "B"]);
+    const nested = child.view.updateModelContext(context("A"));
+    await write(["H", "A", "B"]);
+    await nested;
+    g.request(1, update, context("G"));
+    await write(["H", "A", "G", "B"]);
+    expect(g.response(1)).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
+    const clear = h.view.updateModelContext(null);
+    await write(["A", "G", "B"]);
+    await clear;
+    a.bridge.dispose();
+    await write(["B"]);
+    b.request(2, update, {});
+    await write([]);
+    expect(h.sent).toHaveLength(7);
+    expect(other.sent).toEqual([]);
+    separate.request(2, update, context("X"));
+    await flushMicrotasks();
+    expect(other.sent[0]?.["params"]).toEqual(context("X"));
+    other.reply();
+    for (const frame of [a, b, g, separate])
+      expect(frame.transport.rpc).not.toHaveBeenCalled();
+  });
+
+  it("joins pending own writes with one child snapshot, rejects whole invalid inputs without flushing", async () => {
+    vi.useFakeTimers();
+    const h = await connectOuter();
+    const a = mount(h.view);
+    a.ready();
+    const p = h.view
+      .scheduleModelContext(context("old"))
+      .catch((err: unknown) => err);
+    const q = h.view
+      .scheduleModelContext(context("  "))
+      .catch((err: unknown) => err);
+    for (const [i, bad] of [
+      {
+        content: [...context("partial").content, { type: "image", data: "x" }],
+      },
+      { structuredContent: [] },
+      { structuredContent: { n: NaN } },
+      { structuredContent: { bad: undefined } },
+      { content: [{ type: "text", text: 2 }] },
+    ].entries()) {
+      a.request(i, update, bad);
+      await flushMicrotasks();
+      expect(a.response(i)).toMatchObject({ error: { code: -32602 } });
+    }
+    expect(h.sent).toEqual([]);
+    const data = { x: "```" };
+    a.request(8, update, { ...context("  ", ""), structuredContent: data });
+    data.x = "changed";
+    await flushMicrotasks();
+    expect(h.sent[0]?.["params"]).toEqual(
+      context("  ", '  \n\n````json\n{\n  "x": "```"\n}\n````'),
+    );
+    expect(a.response(8)).toBeUndefined();
+    h.reply();
+    expect(await Promise.all([p, q])).toEqual([undefined, undefined]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(h.sent).toHaveLength(1);
+    expect(a.response(8)).toMatchObject({ result: {} });
+    a.request(9, update, context("  "));
+    await flushMicrotasks();
+    expect(h.sent[1]?.["params"]).toEqual(context("  ", "  "));
+    h.reply();
+  });
+
+  it("seals pending updates before chat and never lets later child writes pass an unacknowledged request", async () => {
+    vi.useFakeTimers();
+    const h = await connectOuter();
+    const a = mount(h.view, "A", { allowMessages: true });
+    a.ready();
+    const pending = h.view
+      .scheduleModelContext(context("first"))
+      .catch((err: unknown) => err);
+    a.request("chat", message, chat("  exactly  "));
+    a.request("after", update, context("last"));
+    await flushMicrotasks();
+    expect(h.sent.map((m) => m["params"])).toEqual([context("first")]);
+    h.reply();
+    expect(await pending).toBeUndefined();
+    await flushMicrotasks();
+    expect(h.sent.map((m) => m["method"])).toEqual([update, message]);
+    expect(h.sent[1]?.["params"]).toEqual(chat("  exactly  "));
+    expect(a.response("chat")).toBeUndefined();
+    h.reply();
+    await flushMicrotasks(16);
+    expect(a.response("chat")).toEqual({
+      jsonrpc: "2.0",
+      id: "chat",
+      result: {},
+    });
+    expect(h.sent[2]?.["params"]).toEqual(context("first", "last"));
+    h.reply();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.sent).toHaveLength(3);
+    expect(a.transport.rpc).not.toHaveBeenCalled();
+  });
+
+  it("requires explicit chat authorization and exactly one user text block; idless requests are inert", async () => {
+    const h = await connectOuter();
+    const a = mount(h.view);
+    a.ready();
+    const b = mount(h.view, "B", { allowMessages: true });
+    b.ready();
+    a.request(0, message, chat("blocked"));
+    for (const [i, params] of [
+      { role: "assistant", ...context("x") },
+      { role: "user", ...context("a", "b") },
+      { role: "user", content: [{ type: "image", data: "x" }] },
+      { role: "user", content: [{ type: "text", text: {} }] },
+      { role: "user", content: [] },
+    ].entries()) {
+      b.request(i, message, params);
+      await flushMicrotasks();
+      expect(b.response(i)).toMatchObject({ error: { code: -32602 } });
+    }
+    expect(a.response(0)).toMatchObject({ error: { code: -32000 } });
+    for (const method of [
+      message,
+      update,
+      "tools/call",
+      "resources/read",
+      "ui/open-link",
+    ]) {
+      b.env.dispatchChildMessage({
+        jsonrpc: "2.0",
+        method,
+        params: {
+          ...chat("ignored"),
+          name: "tool",
+          uri: "ui://a",
+          url: "https://example.org",
+        },
+      });
+    }
+    await flushMicrotasks();
+    expect(h.sent).toEqual([]);
+    expect(b.transport.rpc).not.toHaveBeenCalled();
+    expect(b.env.postedToChild).toHaveLength(6);
+  });
+
+  it.each(["rpc", "timeout", "isError", "malformed"])(
+    "blocks chat after %s until a confirmed new snapshot, without replay",
+    async (kind) => {
+      vi.useFakeTimers();
+      const h = await connectOuter();
+      const a = mount(h.view, "A", { allowMessages: true });
+      a.ready();
+      const rejected = h.view
+        .scheduleModelContext(context("unconfirmed"))
+        .catch((err: unknown) => err);
+      a.request(1, update, context("discard"));
+      a.request(2, message, chat("queued"));
+      await flushMicrotasks();
+      expect(h.sent.map((m) => m["method"])).toEqual([update]);
+      const error = {
+        code: -32601,
+        message: "unsupported",
+        data: { detail: 42 },
+      };
+      if (kind === "timeout") await vi.advanceTimersByTimeAsync(101);
+      else
+        h.reply(
+          kind === "rpc"
+            ? { error }
+            : kind === "isError"
+              ? { result: { isError: true } }
+              : { result: null },
+        );
+      expect(await rejected).toBeInstanceOf(Error);
+      await flushMicrotasks(20);
+      expect(a.response(1)).toMatchObject({
+        error:
+          kind === "rpc"
+            ? error
+            : { code: kind === "isError" ? -32000 : -32603 },
+      });
+      expect(a.response(2)).toHaveProperty("error");
+      a.request(3, message, chat("also blocked"));
+      await flushMicrotasks(10);
+      expect(a.response(3)).toHaveProperty("error");
+      expect(h.sent).toHaveLength(1);
+      const recovered = h.view.updateModelContext(context("clean"));
+      await flushMicrotasks();
+      expect(h.sent.at(-1)?.["params"]).toEqual(context("clean"));
+      h.reply();
+      await recovered;
+      a.request(4, message, chat("retry"));
+      await flushMicrotasks();
+      expect(h.sent.map((m) => m["method"])).toEqual([update, update, message]);
+      h.reply({ error });
+      await flushMicrotasks(16);
+      expect(a.response(4)).toEqual({ jsonrpc: "2.0", id: 4, error });
+      expect(a.transport.rpc).not.toHaveBeenCalled();
+    },
+  );
+
+  it("drops an old generation's queue and compensates a late ack before writing its replacement", async () => {
+    const h = await connectOuter();
+    const old = mount(h.view, "A", { allowMessages: true });
+    old.ready();
+    old.request(1, update, context("old"));
+    old.request(2, message, chat("stale"));
+    old.request(3, update, context("stale"));
+    await flushMicrotasks();
+    expect(h.sent).toHaveLength(1);
+    const next = mount(h.view);
+    next.ready();
+    released(old.env);
+    next.request(1, update, context("new"));
+    old.bridge.dispose();
+    h.reply();
+    await flushMicrotasks(16);
+    expect(h.sent.map((m) => m["params"])).toEqual([context("old"), context()]);
+    expect(old.response(1)).toBeUndefined();
+    expect(next.response(1)).toBeUndefined();
+    h.reply();
+    await flushMicrotasks(16);
+    expect(h.sent[2]?.["params"]).toEqual(context("new"));
+    h.reply();
+    await flushMicrotasks(16);
+    expect(next.response(1)).toMatchObject({ result: {} });
+    expect(h.sent).toHaveLength(3);
+  });
+
+  it("reports failed slot cleanup and keeps the message barrier closed", async () => {
+    const h = await connectOuter();
+    const onError = vi.fn();
+    const a = mount(h.view, "A", { onError });
+    a.ready();
+    a.request(1, update, context("remove"));
+    await flushMicrotasks();
+    h.reply();
+    await flushMicrotasks(16);
+    a.bridge.dispose();
+    await flushMicrotasks();
+    expect(h.sent.at(-1)?.["params"]).toEqual(context());
+    h.reply({ error: { code: -32000, message: "not removed" } });
+    await flushMicrotasks(16);
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ code: "BRIDGE_RPC_ERROR" }),
+    );
+    await expect(h.view.sendMessage("blocked")).rejects.toBeInstanceOf(Error);
+    expect(h.sent).toHaveLength(2);
+  });
+});
+
+describe("Embedded local host", { tags: ["unit"] }, () => {
+  it("keeps chat authorization fixed when the owner reuses the options object", async () => {
+    const h = await connectOuter();
+    const env = createBridgeEnv();
+    const options = {
+      handle: makeMcpHandle(),
+      iframe: env.iframe,
+      transport: createIdleTransport(),
+      window: env.win,
+      parentView: h.view,
+      allowMessages: false,
+    };
+    createEmbeddedSessionHostBridge(options);
+    env.dispatchChildMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "ui/initialize",
+    });
+    options.allowMessages = true;
+    env.dispatchChildMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: message,
+      params: chat("still disabled"),
+    });
+    await flushMicrotasks();
+    expect(h.sent).toEqual([]);
+    expect(env.postedToChild.at(-1)?.message).toMatchObject({
+      id: 2,
+      error: { code: -32000 },
+    });
+  });
+
+  it("keeps tool routing on the original embed when the caller reuses a mutable handle", async () => {
+    const h = await connectOuter();
+    const handle = { ...makeMcpHandle({ embedId: "A" }) };
+    const a = mount(h.view, "A", { handle });
+    a.ready();
+    handle.embedId = "B";
+    a.request(1, "tools/call", { name: "example" });
+    await flushMicrotasks();
+    expect(vi.mocked(a.transport.rpc).mock.calls[0]?.[0].embedId).toBe("A");
+    expect(a.response(1)).toMatchObject({ result: {} });
+  });
+
+  it.each(["tools/call", "resources/read"])(
+    "rejects missing required %s parameters before invoking child RPC",
+    async (method) => {
+      const h = await connectOuter();
+      const a = mount(h.view);
+      a.ready();
+      a.request(1, method, {});
+      await flushMicrotasks();
+      expect(a.transport.rpc).not.toHaveBeenCalled();
+      expect(a.response(1)).toMatchObject({ error: { code: -32602 } });
+    },
+  );
+
+  it("advertises logging and link opening independently and ignores invalid request ids", async () => {
+    const h = await connectOuter();
+    const onLog = vi.fn();
+    const openLink = vi.fn();
+    const a = mount(h.view, "A", { onLog });
+    a.ready();
+    const b = mount(h.view, "B", { openLink });
+    b.ready();
+    const base = { serverTools: {}, serverResources: {} };
+    expect(
+      (a.response("init")?.["result"] as Wire)["hostCapabilities"],
+    ).toEqual({ ...base, logging: {} });
+    expect(
+      (b.response("init")?.["result"] as Wire)["hostCapabilities"],
+    ).toEqual({ ...base, openLinks: {} });
+    for (const id of [false, {}, null])
+      b.request(id, "ui/open-link", { url: "https://example.org" });
+    await flushMicrotasks();
+    expect(openLink).not.toHaveBeenCalled();
+    expect(b.env.postedToChild).toHaveLength(1);
+  });
+  it("answers ping before ready, rejects early business, and never proxies optional or unknown methods", async () => {
+    const h = await connectOuter();
+    const a = mount(h.view);
+    a.request(1, "ping");
+    a.request(2, update, context("too early"));
+    a.request(3, "tools/call", { name: "too early" });
+    a.env.dispatchChildMessage({
+      jsonrpc: "2.0",
+      method: "ui/notifications/initialized",
+    });
+    await flushMicrotasks();
+    expect(a.response(1)).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
+    expect(a.bridge.state.phase).not.toBe("ready");
+    for (const id of [2, 3])
+      expect(a.response(id)).toMatchObject({ error: { code: -32000 } });
+    a.ready();
+    a.request(4, "ui/open-link", { url: "https://example.org" });
+    a.request(5, "ui/request-display-mode", { mode: "fullscreen" });
+    for (const method of [
+      "tools/list",
+      "resources/list",
+      "resources/subscribe",
+      "ui/download-file",
+      "ui/notifications/sandbox-proxy-ready",
+    ]) {
+      a.request(method, method);
+      await flushMicrotasks();
+      expect(a.response(method)).toMatchObject({ error: { code: -32601 } });
+    }
+    expect(a.response(4)).toMatchObject({ error: { code: -32000 } });
+    expect(a.response(5)).toMatchObject({ result: { mode: "inline" } });
+    expect(h.sent).toEqual([]);
+    expect(a.transport.rpc).not.toHaveBeenCalled();
+  });
+
+  it("advertises only enabled handlers and checks every URL and logging level locally", async () => {
+    const h = await connectOuter();
+    const onLog = vi.fn();
+    const onError = vi.fn();
+    const openLink = vi
+      .fn()
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error("failure"));
+    const a = mount(h.view, "A", { onLog, onError, openLink });
+    const log = (level: string) => {
+      a.env.dispatchChildMessage({
+        jsonrpc: "2.0",
+        method: "notifications/message",
+        params: { level, logger: "view", data: { a: 1 } },
+      });
+    };
+    log("info");
+    a.ready();
+    const init = a.response("init")?.["result"] as Wire;
+    expect(init["hostCapabilities"]).toEqual({
+      serverTools: {},
+      serverResources: {},
+      logging: {},
+      openLinks: {},
+    });
+    for (const level of [
+      "debug",
+      "info",
+      "notice",
+      "warning",
+      "error",
+      "critical",
+      "alert",
+      "emergency",
+      "invalid",
+    ])
+      log(level);
+    await flushMicrotasks();
+    expect(onLog).toHaveBeenCalledTimes(8);
+    expect(onLog).toHaveBeenCalledWith({
+      level: "notice",
+      logger: "view",
+      data: { a: 1 },
+    });
+    onLog.mockRejectedValueOnce(new Error("log rejected"));
+    log("info");
+    await flushMicrotasks();
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ code: "BRIDGE_RPC_ERROR" }),
+    );
+    expect(a.env.postedToChild).toHaveLength(1);
+    for (const url of [
+      "javascript:void(0)",
+      "file:///a",
+      "/relative",
+      "//host",
+      "https://",
+    ]) {
+      a.request(url, "ui/open-link", { url });
+      await flushMicrotasks();
+      expect(a.response(url)).toMatchObject({ error: { code: -32602 } });
+    }
+    expect(openLink).not.toHaveBeenCalled();
+    for (const id of [1, 2, 3])
+      a.request(id, "ui/open-link", { url: "https://example.org/doc" });
+    await flushMicrotasks();
+    expect(openLink).toHaveBeenCalledTimes(3);
+    expect(openLink).toHaveBeenCalledWith("https://example.org/doc");
+    expect(a.response(1)).toMatchObject({ result: {} });
+    expect(a.response(2)).toMatchObject({ error: { code: -32000 } });
+    expect(a.response(3)).toMatchObject({ error: { code: -32603 } });
+    expect(h.sent).toEqual([]);
+    expect(a.transport.rpc).not.toHaveBeenCalled();
+  });
+
+  it("intersects display modes and discards stale decisions without leaking the outer context", async () => {
+    const h = await connectOuter();
+    let decide!: (mode: "pip") => void;
+    const decision = new Promise<"pip">((resolve) => {
+      decide = resolve;
+    });
+    const requestDisplayMode = vi
+      .fn()
+      .mockReturnValueOnce(decision)
+      .mockReturnValueOnce("inline");
+    const a = mount(h.view, "A", {
+      availableDisplayModes: ["inline", "pip", "fullscreen"],
+      requestDisplayMode,
+    });
+    a.request(1, "ui/initialize", {
+      appCapabilities: { availableDisplayModes: ["pip"] },
+    });
+    expect(a.response(1)).toMatchObject({ error: { code: -32000 } });
+    a.request(2, "ui/initialize", {
+      appCapabilities: { availableDisplayModes: ["inline", "pip"] },
+    });
+    expect(a.response(2)).toMatchObject({
+      result: { hostContext: { availableDisplayModes: ["inline", "pip"] } },
+    });
+    const changed = "ui/notifications/host-context-changed";
+    h.receive({
+      jsonrpc: "2.0",
+      method: changed,
+      params: { theme: "light", secret: 42 },
+    });
+    a.request(3, "ui/request-display-mode", { mode: "other" });
+    a.request(4, "ui/request-display-mode", { mode: "fullscreen" });
+    await flushMicrotasks();
+    expect(a.response(3)).toMatchObject({ error: { code: -32602 } });
+    expect(a.response(4)).toMatchObject({ result: { mode: "inline" } });
+    expect(requestDisplayMode).not.toHaveBeenCalled();
+    expect(a.notifications(changed)).toEqual([]);
+    a.request(5, "ui/request-display-mode", { mode: "pip" });
+    await flushMicrotasks();
+    expect(requestDisplayMode).toHaveBeenCalledWith("pip");
+    a.bridge.updateControlParams({ displayMode: "pip" });
+    a.bridge.updateControlParams({ displayMode: "inline" });
+    decide("pip");
+    await flushMicrotasks();
+    expect(a.response(5)).toMatchObject({ result: { mode: "inline" } });
+    a.request(6, "ui/request-display-mode", { mode: "pip" });
+    await flushMicrotasks();
+    expect(a.response(6)).toMatchObject({ result: { mode: "inline" } });
+    requestDisplayMode.mockReturnValueOnce("pip");
+    a.request(7, "ui/request-display-mode", { mode: "pip" });
+    await flushMicrotasks();
+    expect(a.response(7)).toMatchObject({ result: { mode: "pip" } });
+    expect(a.notifications(changed).map((m) => m["params"])).toEqual([
+      { displayMode: "pip" },
+      { displayMode: "inline" },
+      { displayMode: "pip" },
+    ]);
+    expect(a.transport.rpc).not.toHaveBeenCalled();
+  });
+
+  it("does not deliver misaddressed child responses or infer tool events from RPC", async () => {
+    const h = await connectOuter();
+    const transport = createIdleTransport();
+    const a = mount(h.view, "A", { transport });
+    a.ready();
+    for (const [id, embedId, returnedId] of [
+      [1, "B", 1],
+      [2, "A", 99],
+    ] as const) {
+      vi.mocked(transport.rpc).mockResolvedValueOnce({
+        embedId,
+        payload: {
+          jsonrpc: "2.0",
+          id: returnedId,
+          result: { secret: "wrong" },
+        },
+      });
+      a.request(id, "tools/call", { name: "same", arguments: {} });
+      await flushMicrotasks();
+    }
+    expect(transport.rpc).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(a.env.postedToChild)).not.toContain("wrong");
+    expect(a.response(99)).toBeUndefined();
+    expect(a.notifications("ui/notifications/tool-result")).toEqual([]);
+    expect(h.sent).toEqual([]);
+  });
+
+  it("addresses exactly one initialized frame, with one ordered execution and lossless native result", async () => {
+    const h = await connectOuter();
+    const a = mount(h.view);
+    const b = mount(h.view, "B");
+    const input = { arguments: { x: 1 } };
+    const result = {
+      content: [{ type: "text" as const, text: "native" }],
+      _meta: { trace: 42 },
+    };
+    expect(a.bridge.notifyToolInput(input)).toBe(false);
+    a.ready();
+    b.ready();
+    h.receive({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-input",
+      params: input,
+    });
+    expect(a.bridge.notifyToolResult(result)).toBe(false);
+    expect(a.bridge.notifyToolInput({ arguments: { bad: 1n } })).toBe(false);
+    expect(a.bridge.notifyToolInputPartial({ arguments: {} })).toBe(true);
+    expect(a.bridge.notifyToolInputPartial(input)).toBe(true);
+    expect(a.bridge.notifyToolInput(input)).toBe(true);
+    expect(a.bridge.notifyToolInput(input)).toBe(false);
+    expect(a.bridge.notifyToolInputPartial(input)).toBe(false);
+    expect(a.bridge.notifyToolResult(result)).toBe(true);
+    expect(a.bridge.notifyToolResult(result)).toBe(false);
+    expect(a.bridge.notifyToolCancelled({})).toBe(false);
+    expect(a.env.postedToChild.slice(1).map((e) => e.message)).toEqual([
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-input-partial",
+        params: { arguments: {} },
+      },
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-input-partial",
+        params: input,
+      },
+      { jsonrpc: "2.0", method: "ui/notifications/tool-input", params: input },
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: result,
+      },
+    ]);
+    expect(b.env.postedToChild).toHaveLength(1);
+    expect(b.bridge.notifyToolCancelled({ reason: "stop" })).toBe(true);
+    expect(b.bridge.notifyToolInput(input)).toBe(false);
+    expect(b.bridge.notifyToolCancelled({})).toBe(false);
+    expect(b.env.postedToChild[1]?.message).toEqual({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-cancelled",
+      params: { reason: "stop" },
+    });
+  });
+});
+
+describe("Embedded lifecycle", { tags: ["unit"] }, () => {
+  it("rejects invalid timeout values and cancels retry on dispose", async () => {
+    vi.useFakeTimers();
+    const h = await connectOuter();
+    for (const teardownTimeoutMs of [0, -1, 1.2, Infinity, NaN]) {
+      expect(() => mount(h.view, "A", { teardownTimeoutMs })).toThrow();
+    }
+    const transport = createIdleTransport();
+    vi.mocked(transport.events).mockRejectedValueOnce(new Error("temporary"));
+    const a = mount(h.view, "A", { transport });
+    a.ready();
+    await flushMicrotasks();
+    expect(transport.events).toHaveBeenCalledTimes(1);
+    a.bridge.dispose();
+    await flushMicrotasks();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(transport.events).toHaveBeenCalledTimes(1);
+    released(a.env);
+  });
+  it("stops business and aborts RPC immediately but waits for an exact ack before owner detach", async () => {
+    vi.useFakeTimers();
+    const h = await connectOuter();
+    const transport = createIdleTransport();
+    let resolveRpc!: (result: EmbedRpcResponse) => void;
+    vi.mocked(transport.rpc).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRpc = resolve;
+        }),
+    );
+    const a = mount(h.view, "A", { transport });
+    a.ready();
+    a.request(1, "tools/call", { name: "pending" });
+    a.request(2, update, context("pending"));
+    await flushMicrotasks();
+    const detach = vi.fn();
+    const closing = a.bridge.teardown("tab closed").finally(detach);
+    const repeated = a.bridge.teardown("again");
+    const [td] = a.notifications(teardown);
+    expect(td?.["id"]).toBeTypeOf("string");
+    expect(a.notifications(teardown)).toEqual([
+      {
+        jsonrpc: "2.0",
+        id: td?.["id"],
+        method: teardown,
+        params: { reason: "tab closed" },
+      },
+    ]);
+    expect(vi.mocked(transport.rpc).mock.calls[0]?.[1]?.signal?.aborted).toBe(
+      true,
+    );
+    expect(
+      vi.mocked(transport.events).mock.calls[0]?.[1]?.signal?.aborted,
+    ).toBe(true);
+    expect(a.env.getListenerCounts()).toEqual({
+      message: 1,
+      csp: 0,
+      load: 0,
+      error: 0,
+      media: 0,
+      resizeObserversConnected: 0,
+    });
+    expect(a.bridge.notifyToolCancelled({})).toBe(false);
+    resolveRpc({
+      embedId: "A",
+      payload: { jsonrpc: "2.0", id: 1, result: {} },
+    });
+    a.request(3, "ping");
+    const ack = { jsonrpc: "2.0", id: td?.["id"], result: {} };
+    a.env.dispatchMessage(a.env.otherWindow, ack);
+    for (const wrong of [
+      { id: "wrong" },
+      { jsonrpc: "1.0" },
+      { method: "ping" },
+      { error: { code: -32000, message: "bad" } },
+    ]) {
+      a.env.dispatchChildMessage({ ...ack, ...wrong });
+    }
+    await flushMicrotasks();
+    expect(detach).not.toHaveBeenCalled();
+    expect(a.env.postedToChild).toHaveLength(2);
+    a.env.dispatchChildMessage(ack);
+    await Promise.all([closing, repeated, a.bridge.teardown()]);
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(a.notifications(teardown)).toHaveLength(1);
+    released(a.env);
+    h.view.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("shares the 1000ms timeout outcome, releases listeners and still permits owner detach", async () => {
+    vi.useFakeTimers();
+    const h = await connectOuter();
+    const a = mount(h.view);
+    a.ready();
+    const detach = vi.fn();
+    const wait = expect(
+      a.bridge.teardown().finally(detach),
+    ).rejects.toBeInstanceOf(Error);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(detach).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await wait;
+    expect(detach).toHaveBeenCalledTimes(1);
+    await expect(a.bridge.teardown()).rejects.toBeInstanceOf(Error);
+    expect(a.notifications(teardown)).toHaveLength(1);
+    released(a.env);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("propagates child RPC errors and sending failures; no request before initialization or without a window", async () => {
+    const h = await connectOuter();
+    const a = mount(h.view);
+    a.ready();
+    const closing = a.bridge.teardown();
+    const error = {
+      code: -32001,
+      message: "cannot close",
+      data: { dirty: true },
+    };
+    a.env.dispatchChildMessage({
+      jsonrpc: "2.0",
+      id: a.notifications(teardown)[0]?.["id"],
+      error,
+    });
+    await expect(closing).rejects.toBeInstanceOf(McpAppRpcError);
+    await expect(closing).rejects.toMatchObject(error);
+    released(a.env);
+    const b = mount(h.view);
+    b.ready();
+    vi.spyOn(b.env.childWindow, "postMessage").mockImplementation(() => {
+      throw new Error("unreachable");
+    });
+    expect(b.bridge.notifyToolCancelled({})).toBe(false);
+    await expect(b.bridge.teardown()).rejects.toBeInstanceOf(Error);
+    released(b.env);
+    const c = mount(h.view);
+    await c.bridge.teardown();
+    expect(c.env.postedToChild).toEqual([]);
+    released(c.env);
+    const d = mount(h.view);
+    d.ready();
+    Object.defineProperty(d.env.iframe, "contentWindow", { value: null });
+    expect(d.bridge.notifyToolInput({ arguments: {} })).toBe(false);
+    await d.bridge.teardown();
+    expect(d.notifications(teardown)).toEqual([]);
+    released(d.env);
+  });
+
+  it("disposes synchronously, interrupts an existing wait once and keeps teardown ids unique across remounts", async () => {
+    vi.useFakeTimers();
+    const h = await connectOuter();
+    const a = mount(h.view);
+    a.ready();
+    const first = expect(a.bridge.teardown()).rejects.toBeInstanceOf(Error);
+    a.bridge.dispose();
+    a.bridge.dispose();
+    released(a.env);
+    await first;
+    const b = mount(h.view);
+    b.ready();
+    b.bridge.dispose();
+    b.bridge.dispose();
+    released(b.env);
+    await b.bridge.teardown();
+    expect(a.notifications(teardown)).toHaveLength(1);
+    expect(b.notifications(teardown)).toHaveLength(1);
+    expect(a.notifications(teardown)[0]?.["id"]).not.toEqual(
+      b.notifications(teardown)[0]?.["id"],
+    );
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not let an old teardown acknowledgement remove a replacement", async () => {
+    const h = await connectOuter();
+    const a = mount(h.view);
+    a.ready();
+    const closing = a.bridge.teardown().catch((err: unknown) => err);
+    const b = mount(h.view);
+    b.ready();
+    a.env.dispatchChildMessage({
+      jsonrpc: "2.0",
+      id: a.notifications(teardown)[0]?.["id"],
+      result: {},
+    });
+    await closing;
+    released(a.env);
+    b.request(1, update, context("replacement"));
+    await flushMicrotasks();
+    expect(h.sent.at(-1)?.["params"]).toEqual(context("replacement"));
+    h.reply();
+    await flushMicrotasks(16);
+    expect(b.response(1)).toMatchObject({ result: {} });
+  });
+
+  it("cascades upstream teardown in parallel, freezes writes, then acknowledges even a child timeout", async () => {
+    vi.useFakeTimers();
+    const h = await connectOuter();
+    const a = mount(h.view);
+    a.ready();
+    const b = mount(h.view, "B", { teardownTimeoutMs: 25 });
+    b.ready();
+    h.receive({
+      jsonrpc: "2.0",
+      method: teardown,
+      id: "up",
+      params: { reason: "close" },
+    });
+    await flushMicrotasks();
+    expect(a.notifications(teardown)).toHaveLength(1);
+    expect(b.notifications(teardown)).toHaveLength(1);
+    await expect(h.view.sendMessage("blocked")).rejects.toBeInstanceOf(Error);
+    a.env.dispatchChildMessage({
+      jsonrpc: "2.0",
+      id: a.notifications(teardown)[0]?.["id"],
+      result: {},
+    });
+    await vi.advanceTimersByTimeAsync(24);
+    expect(h.sent).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.sent).toEqual([{ jsonrpc: "2.0", id: "up", result: {} }]);
+    expect(h.view.closed).toBe(true);
+    released(a.env);
+    released(b.env);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("close aborts pending and queued work and synchronously releases every bound bridge", async () => {
+    vi.useFakeTimers();
+    const h = await connectOuter();
+    const a = mount(h.view);
+    a.ready();
+    const b = mount(h.view, "B");
+    b.ready();
+    const waits = Promise.allSettled([
+      h.view.updateModelContext(context("x")),
+      h.view.sendMessage("never"),
+      h.view.scheduleModelContext(context("queued")),
+    ]);
+    await flushMicrotasks();
+    h.view.close();
+    expect((await waits).map((r) => r.status)).toEqual([
+      "rejected",
+      "rejected",
+      "rejected",
+    ]);
+    expect(h.sent.map((m) => m["method"])).toEqual([update]);
+    for (const frame of [a, b]) {
+      released(frame.env);
+      expect(frame.notifications(teardown)).toHaveLength(1);
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps detached snapshots live but force-releases interrupted sessions exactly once", async () => {
+    vi.useFakeTimers();
+    const h = await connectOuter();
+    const transport = createIdleTransport();
+    const onClosed = vi.fn();
+    for (const [seq, status] of [
+      [1, "detached"],
+      [2, "interrupted"],
+    ] as const) {
+      vi.mocked(transport.events).mockResolvedValueOnce({
+        embedId: "A",
+        seq,
+        snapshot: makeSnapshot({ status }),
+        events: [],
+      });
+    }
+    const a = mount(h.view, "A", { transport, onClosed });
+    a.ready();
+    await flushMicrotasks(20);
+    expect(transport.events).toHaveBeenCalledTimes(2);
+    expect(onClosed).toHaveBeenCalledTimes(1);
+    expect(onClosed).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "interrupted" }),
+    );
+    expect(a.notifications(teardown)).toHaveLength(1);
+    released(a.env);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
 
 describe(
@@ -665,13 +1750,14 @@ describe(
   "TC-E21: createEmbeddedSessionHostBridge source verification, ui/initialize payload, and shallow diff",
   { tags: ["unit"] },
   () => {
-    it("verifies event.source, responds to ui/initialize with full required hostContext, and diffs updates", () => {
+    it("verifies event.source, responds to ui/initialize with full required hostContext, and diffs updates", async () => {
       vi.useFakeTimers();
       const env = createBridgeEnv({ initialDark: true, initialWidth: 640 });
       const transport = createIdleTransport();
       const onReady = vi.fn();
 
       const bridge = createEmbeddedSessionHostBridge({
+        parentView: (await connectOuter()).view,
         handle: makeMcpHandle({ prefersBorder: true }),
         iframe: env.iframe,
         container: env.container,
@@ -875,16 +1961,42 @@ describe(
       vi.advanceTimersByTime(100);
       expect(env.postedToChild).toHaveLength(countAfterFixedWidth);
 
+      const beforeDispose = bridge.controlParams;
       bridge.dispose();
-      // Updates after dispose are safe no-ops.
-      bridge.updateControlParams({ theme: "dark" });
-      expect(env.postedToChild).toHaveLength(countAfterFixedWidth);
+      const emergency = env.postedToChild.slice(countAfterFixedWidth);
+      const emergencyId = emergency[0]?.message["id"];
+      expect(emergencyId).toBeTypeOf("string");
+      expect(emergency.map((entry) => entry.message)).toEqual([
+        {
+          jsonrpc: "2.0",
+          id: emergencyId,
+          method: "ui/resource-teardown",
+          params: {},
+        },
+      ]);
+      released(env);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Emergency disposal never waits for the ack or accepts more updates.
+      env.dispatchChildMessage({
+        jsonrpc: "2.0",
+        id: emergencyId,
+        result: {},
+      });
+      bridge.updateControlParams({ theme: "dark", displayMode: "pip" });
+      env.triggerContainerResize(980);
+      bridge.dispose();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(bridge.controlParams).toEqual(beforeDispose);
+      expect(env.postedToChild.slice(countAfterFixedWidth)).toEqual(emergency);
+      released(env);
     });
 
-    it("captures pre-handshake ResizeObserver width and explicit theme without pushing premature notifications", () => {
+    it("captures pre-handshake ResizeObserver width and explicit theme without pushing premature notifications", async () => {
       vi.useFakeTimers();
       const env = createBridgeEnv({ initialDark: true, initialWidth: 640 });
       const bridge = createEmbeddedSessionHostBridge({
+        parentView: (await connectOuter()).view,
         handle: makeMcpHandle(),
         iframe: env.iframe,
         container: env.container,
@@ -925,7 +2037,7 @@ describe(
   "TC-E22: auto-height validation, clamping, deadzone, debounce, zero oscillation, and fixed height lock",
   { tags: ["unit"] },
   () => {
-    it("enforces auto-height bounds, deadzone, debounce, hard cap, and zero host-context feedback", () => {
+    it("enforces auto-height bounds, deadzone, debounce, hard cap, and zero host-context feedback", async () => {
       vi.useFakeTimers();
       const env = createBridgeEnv({
         initialWidth: 640,
@@ -935,6 +2047,7 @@ describe(
       const onSizeChanged = vi.fn();
 
       const bridge = createEmbeddedSessionHostBridge({
+        parentView: (await connectOuter()).view,
         handle: makeMcpHandle(),
         iframe: env.iframe,
         container: env.container,
@@ -1067,11 +2180,12 @@ describe(
       bridge.dispose();
     });
 
-    it("locks iframe height in fixed mode and reports diagnostic size-changed as applied:false", () => {
+    it("locks iframe height in fixed mode and reports diagnostic size-changed as applied:false", async () => {
       vi.useFakeTimers();
       const env = createBridgeEnv();
       const onSizeChanged = vi.fn();
       const bridge = createEmbeddedSessionHostBridge({
+        parentView: (await connectOuter()).view,
         handle: makeMcpHandle(),
         iframe: env.iframe,
         container: env.container,
@@ -1111,7 +2225,8 @@ describe(
   "TC-E23: RPC forwarding, event polling sync, error isolation, and clean disposal",
   { tags: ["unit"] },
   () => {
-    it("forwards tools/call, resources/read, ui/update-model-context and syncs external events", async () => {
+    it("routes tools and resources to the child but waits for the outer context ack", async () => {
+      const outer = await connectOuter();
       const env = createBridgeEnv();
       const rpcSpy = vi.fn(
         (req: EmbedRpcRequest): Promise<EmbedRpcResponse> => {
@@ -1178,6 +2293,7 @@ describe(
       const handle = makeMcpHandle();
 
       const bridge = createEmbeddedSessionHostBridge({
+        parentView: outer.view,
         handle,
         iframe: env.iframe,
         container: env.container,
@@ -1195,7 +2311,6 @@ describe(
         method: "ui/initialize",
       });
 
-      // Forward the 3 standard MCP Apps methods + read-only error + thrown RPC error + unknown method.
       env.dispatchChildMessage({
         jsonrpc: "2.0",
         id: 10,
@@ -1237,7 +2352,7 @@ describe(
         method: "tools/call",
         params: { name: "empty_err", arguments: {} },
       });
-      // Notification-only forwarded method (no id) does not post a reply.
+      // Request-only methods without an id must not reach either destination.
       env.dispatchChildMessage({
         jsonrpc: "2.0",
         method: "ui/update-model-context",
@@ -1246,7 +2361,23 @@ describe(
 
       await flushMicrotasks();
 
-      expect(rpcSpy).toHaveBeenCalledTimes(7);
+      expect(rpcSpy).toHaveBeenCalledTimes(5);
+      const outerId = outer.sent[0]?.["id"];
+      expect(["number", "string"]).toContain(typeof outerId);
+      expect(outer.sent).toEqual([
+        {
+          jsonrpc: "2.0",
+          id: outerId,
+          method: update,
+          params: context("summary"),
+        },
+      ]);
+      expect(env.postedToChild.some(({ message: m }) => m["id"] === 12)).toBe(
+        false,
+      );
+      outer.reply();
+      await flushMicrotasks(16);
+      expect(outer.sent).toHaveLength(1);
       for (const call of rpcSpy.mock.calls) {
         expect(call[0].embedId).toBe(handle.embedId);
       }
@@ -1269,7 +2400,7 @@ describe(
       expect(byId.get(12)).toEqual({
         jsonrpc: "2.0",
         id: 12,
-        result: { echoedMethod: "ui/update-model-context" },
+        result: {},
       });
       expect(byId.get(13)).toMatchObject({
         jsonrpc: "2.0",
@@ -1350,6 +2481,10 @@ describe(
       });
       expect(pollCalls).toHaveLength(2);
 
+      released(env);
+      expect(
+        env.postedToChild.filter(({ message: m }) => m["method"] === teardown),
+      ).toHaveLength(1);
       // Dispose cleans up all listeners and observers cleanly.
       bridge.dispose();
       bridge.dispose(); // idempotent
@@ -1394,6 +2529,7 @@ describe(
       };
 
       const bridge = createEmbeddedSessionHostBridge({
+        parentView: (await connectOuter()).view,
         handle: makeMcpHandle(),
         iframe: env.iframe,
         container: env.container,
@@ -1425,6 +2561,7 @@ describe(
       );
       expect(onClosed).toHaveBeenCalledTimes(1);
 
+      released(env);
       bridge.dispose();
     });
 
@@ -1443,6 +2580,7 @@ describe(
 
         const eventsSpy = vi.fn(() => Promise.reject(terminalError));
         const bridge = createEmbeddedSessionHostBridge({
+          parentView: (await connectOuter()).view,
           handle,
           iframe: env.iframe,
           container: env.container,
@@ -1483,6 +2621,7 @@ describe(
         expect(onError).toHaveBeenCalledTimes(1);
         expect(onClosed).toHaveBeenCalledTimes(1);
 
+        released(env);
         bridge.dispose();
       }
     });
@@ -1493,13 +2632,14 @@ describe(
   "TC-E24: HTTP-only degraded state machine (CSP vs 3s mount timeout vs 8s init timeout, web-app/none, crash isolation)",
   { tags: ["unit"] },
   () => {
-    it("Branch A: transitions to blocked-by-host-csp on matching securitypolicyviolation and ignores unrelated CSP", () => {
+    it("Branch A: transitions to blocked-by-host-csp on matching securitypolicyviolation and ignores unrelated CSP", async () => {
       vi.useFakeTimers();
       const env = createBridgeEnv();
       const states: EmbeddedSessionFrameState[] = [];
       const handle = makeMcpHandle();
 
       const bridge = createEmbeddedSessionHostBridge({
+        parentView: (await connectOuter()).view,
         handle,
         iframe: env.iframe,
         container: env.container,
@@ -1562,11 +2702,13 @@ describe(
         expect(bridge.state.reason.kind).toBe("blocked-by-host-csp");
       }
       expect(states.map((s) => s.phase)).toEqual(["mounting-http", "degraded"]);
+      released(env);
       bridge.dispose();
 
       // Also supports violatedDirective fallback + loopback localhost blockedURI.
       const env2 = createBridgeEnv();
       const bridge2 = createEmbeddedSessionHostBridge({
+        parentView: (await connectOuter()).view,
         handle,
         iframe: env2.iframe,
         container: env2.container,
@@ -1591,12 +2733,13 @@ describe(
       bridge2.dispose();
     });
 
-    it("Branch B: degrades to mount-timeout after 3000ms without claiming CSP block", () => {
+    it("Branch B: degrades to mount-timeout after 3000ms without claiming CSP block", async () => {
       vi.useFakeTimers();
       const env = createBridgeEnv();
       const handle = makeMcpHandle();
 
       const bridge = createEmbeddedSessionHostBridge({
+        parentView: (await connectOuter()).view,
         handle,
         iframe: env.iframe,
         container: env.container,
@@ -1619,15 +2762,17 @@ describe(
         },
       });
       expect(env.iframe.getAttribute?.("srcdoc")).toBeNull();
+      released(env);
       bridge.dispose();
     });
 
-    it("Branch C: transitions to initializing on load and degrades to init-timeout after 8000ms", () => {
+    it("Branch C: transitions to initializing on load and degrades to init-timeout after 8000ms", async () => {
       vi.useFakeTimers();
       const env = createBridgeEnv();
       const handle = makeMcpHandle();
 
       const bridge = createEmbeddedSessionHostBridge({
+        parentView: (await connectOuter()).view,
         handle,
         iframe: env.iframe,
         container: env.container,
@@ -1660,6 +2805,7 @@ describe(
         },
       });
       expect(env.iframe.getAttribute?.("srcdoc")).toBeNull();
+      released(env);
       bridge.dispose();
     });
 
@@ -1692,6 +2838,7 @@ describe(
       };
 
       const bridge = createEmbeddedSessionHostBridge({
+        parentView: (await connectOuter()).view,
         handle,
         iframe: env.iframe,
         container: env.container,
@@ -1729,10 +2876,12 @@ describe(
         reason: crashReason,
       });
       expect(env.iframe.getAttribute?.("srcdoc")).toBeNull();
+      released(env);
       bridge.dispose();
     });
 
-    it("degrades immediately without mounting iframe for web-app and none handles", () => {
+    it("degrades immediately without mounting iframe for web-app and none handles", async () => {
+      const { view: parentView } = await connectOuter();
       const env = createBridgeEnv();
       const transport = createIdleTransport();
 
@@ -1748,10 +2897,6 @@ describe(
       const webStates: EmbeddedSessionFrameState[] = [];
       const webBridge = createEmbeddedSessionHostBridge({
         handle: webHandle,
-        iframe: env.iframe,
-        transport,
-        window: env.win,
-        document: env.doc,
         onStateChange: (s) => webStates.push(s),
       });
 
@@ -1766,6 +2911,8 @@ describe(
       expect(transport.events).not.toHaveBeenCalled();
       webBridge.updateControlParams({ theme: "dark" });
       expect(webBridge.hostContext.theme).toBe("dark");
+      expect(webBridge.notifyToolInput({ arguments: {} })).toBe(false);
+      await webBridge.teardown();
       webBridge.dispose();
 
       const headlessHandle: EmbedHeadlessSessionHandle = {
@@ -1778,9 +2925,6 @@ describe(
       };
       const noneBridge = createEmbeddedSessionHostBridge({
         handle: headlessHandle,
-        transport,
-        window: env.win,
-        document: env.doc,
       });
       expect(noneBridge.state).toEqual({
         phase: "degraded",
@@ -1789,11 +2933,22 @@ describe(
         reason: { kind: "no-ui" },
       });
       expect(noneBridge.controlParams.readOnly).toBe(true);
+      await noneBridge.teardown();
       noneBridge.dispose();
+      expectTypeOf<{
+        handle: EmbedHeadlessSessionHandle;
+        parentView: McpAppViewClient;
+      }>().not.toExtend<CreateEmbeddedSessionHostBridgeOptions>();
+      expectTypeOf<{
+        handle: EmbedWebAppSessionHandle;
+        allowMessages: true;
+      }>().not.toExtend<CreateEmbeddedSessionHostBridgeOptions>();
 
       // Missing iframe or window for mcp-app throws a clear error.
       expect(() =>
+        // @ts-expect-error MCP requires an iframe.
         createEmbeddedSessionHostBridge({
+          parentView,
           handle: makeMcpHandle(),
           transport,
           window: env.win,
@@ -1801,6 +2956,7 @@ describe(
       ).toThrow(/requires an iframe/);
       expect(() =>
         createEmbeddedSessionHostBridge({
+          parentView,
           handle: makeMcpHandle(),
           iframe: env.iframe,
           transport,

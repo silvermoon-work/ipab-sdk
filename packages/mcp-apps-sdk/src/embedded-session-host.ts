@@ -10,7 +10,9 @@ import {
   type EmbedErrorCode,
   type EmbedEventsResponse,
   type EmbedEventsSpec,
-  type EmbedJsonRpcRequest,
+  type EmbedDisplayMode,
+  type EmbedHeadlessSessionHandle,
+  type EmbedWebAppSessionHandle,
   type EmbedLimitsConfig,
   type EmbedMcpAppSessionHandle,
   type EmbedRpcRequest,
@@ -24,7 +26,22 @@ import {
   type EmbeddedHostContextPayload,
   type EmbeddedSessionFrameState,
 } from "./embedded-session-types.js";
-import type { McpAppMessageEventLike } from "./view.js";
+import type {
+  McpAppMessageEventLike,
+  McpAppToolCallResult,
+  McpAppViewClient,
+} from "./view.js";
+import type { LoggingLevel } from "@modelcontextprotocol/sdk/types.js";
+import {
+  isRecord,
+  isText,
+  McpAppRpcError,
+  viewContexts,
+} from "./view-context.js";
+import {
+  createToolNotifications,
+  createTeardown,
+} from "./embedded-lifecycle.js";
 
 const MCP_APPS_PROTOCOL_VERSION = "2026-01-26" as const;
 const WIDTH_DEBOUNCE_MS = 60;
@@ -33,11 +50,20 @@ const RESIZE_DEADZONE_PX = 2;
 const EVENT_POLL_RETRY_BACKOFF_MS = 500;
 const DARK_COLOR_SCHEME_QUERY = "(prefers-color-scheme: dark)";
 
-const FORWARDED_RPC_METHODS = new Set<string>([
-  "tools/call",
-  "resources/read",
-  "ui/update-model-context",
+const LOG_LEVELS: ReadonlySet<string> = new Set([
+  "debug",
+  "info",
+  "notice",
+  "warning",
+  "error",
+  "critical",
+  "alert",
+  "emergency",
 ]);
+
+function isDisplayMode(mode: unknown): mode is EmbedDisplayMode {
+  return mode === "inline" || mode === "pip" || mode === "fullscreen";
+}
 
 export interface EmbeddedSessionTransport {
   rpc(
@@ -173,11 +199,10 @@ export interface EmbeddedSessionBridgeError {
   readonly cause?: unknown;
 }
 
-export interface CreateEmbeddedSessionHostBridgeOptions {
-  readonly handle: EmbedSessionHandle;
-  readonly iframe?: EmbeddedSessionIframeLike | null;
+type MaybePromise<T> = T | Promise<T>;
+
+interface BridgeOptions {
   readonly container?: EmbeddedSessionContainerLike | null;
-  readonly transport: EmbeddedSessionTransport;
   readonly controlParams?: EmbedControlParamsInput;
   readonly limits?: Partial<EmbedLimitsConfig>;
   readonly generation?: number;
@@ -192,16 +217,52 @@ export interface CreateEmbeddedSessionHostBridgeOptions {
   readonly onError?: (error: EmbeddedSessionBridgeError) => void;
 }
 
+interface McpBridgeOptions extends BridgeOptions {
+  readonly handle: EmbedMcpAppSessionHandle;
+  readonly iframe: EmbeddedSessionIframeLike;
+  readonly transport: EmbeddedSessionTransport;
+  readonly parentView: McpAppViewClient;
+  readonly allowMessages?: boolean;
+  readonly teardownTimeoutMs?: number;
+  readonly onLog?: (params: {
+    level: LoggingLevel;
+    logger?: string;
+    data: unknown;
+  }) => MaybePromise<void>;
+  readonly openLink?: (url: string) => MaybePromise<boolean>;
+  readonly availableDisplayModes?: readonly EmbedDisplayMode[];
+  readonly requestDisplayMode?: (
+    mode: EmbedDisplayMode,
+  ) => MaybePromise<EmbedDisplayMode>;
+}
+
+export type CreateEmbeddedSessionHostBridgeOptions =
+  | McpBridgeOptions
+  | (BridgeOptions & {
+      readonly handle: EmbedWebAppSessionHandle | EmbedHeadlessSessionHandle;
+      readonly parentView?: never;
+      readonly allowMessages?: never;
+    });
+
+function isMcpBridge(
+  options: CreateEmbeddedSessionHostBridgeOptions,
+): options is McpBridgeOptions {
+  return options.handle.uiKind === "mcp-app";
+}
+
 export interface EmbeddedSessionHostBridge {
   readonly state: EmbeddedSessionFrameState;
   readonly controlParams: EmbedControlParams;
   readonly hostContext: EmbeddedHostContextPayload;
   updateControlParams(input: EmbedControlParamsInput): void;
+  notifyToolInputPartial(params: {
+    arguments: Record<string, unknown>;
+  }): boolean;
+  notifyToolInput(params: { arguments: Record<string, unknown> }): boolean;
+  notifyToolResult(result: McpAppToolCallResult): boolean;
+  notifyToolCancelled(params: { reason?: string }): boolean;
+  teardown(reason?: string): Promise<void>;
   dispose(): void;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 type TerminalEventErrorCode = "EMBED_REVOKED" | "EMBED_FORBIDDEN";
@@ -410,8 +471,11 @@ function mergeControlParams(
 }
 
 export function createEmbeddedSessionHostBridge(
-  options: CreateEmbeddedSessionHostBridgeOptions,
+  input: CreateEmbeddedSessionHostBridgeOptions,
 ): EmbeddedSessionHostBridge {
+  // The owner may reuse its options object for another attachment.
+  const options = { ...input };
+  let availableDisplayModes: readonly EmbedDisplayMode[] | undefined;
   const globals = globalThis as unknown as {
     readonly window?: EmbeddedSessionWindowLike;
     readonly document?: EmbeddedSessionDocumentLike;
@@ -446,6 +510,7 @@ export function createEmbeddedSessionHostBridge(
     return {
       theme,
       displayMode: currentParams.displayMode,
+      ...(availableDisplayModes && { availableDisplayModes }),
       containerDimensions: toWireContainerDimensions(dims),
       ipab: {
         embedded: true,
@@ -456,22 +521,23 @@ export function createEmbeddedSessionHostBridge(
 
   let currentHostContext = computeHostContext();
 
-  if (options.handle.uiKind !== "mcp-app") {
+  if (!isMcpBridge(options)) {
+    const handle = Object.freeze({ ...options.handle });
     const degradedState: EmbeddedSessionFrameState =
-      options.handle.uiKind === "web-app"
+      handle.uiKind === "web-app"
         ? {
             phase: "degraded",
             generation,
-            handle: options.handle,
+            handle,
             reason: {
               kind: "web-app-only",
-              webUrl: options.handle.webUrl,
+              webUrl: handle.webUrl,
             },
           }
         : {
             phase: "degraded",
             generation,
-            handle: options.handle,
+            handle,
             reason: { kind: "no-ui" },
           };
     options.onStateChange?.(degradedState);
@@ -489,31 +555,57 @@ export function createEmbeddedSessionHostBridge(
         currentParams = mergeControlParams(currentParams, input);
         currentHostContext = computeHostContext();
       },
-      dispose(): void {
-        // Non-MCP handles do not mount an iframe or attach listeners.
-      },
+      ...createToolNotifications(() => false),
+      teardown: () => Promise.resolve(),
+      dispose() {},
     };
   }
 
+  const context = viewContexts.get(options.parentView);
+  if (!context || options.parentView.closed)
+    throw new TypeError("Embedded MCP sessions require a live parentView");
   if (!resolvedWin) {
     throw new Error(
       "Embedded session host bridge requires a browser window for mcp-app handles.",
     );
   }
   const win: EmbeddedSessionWindowLike = resolvedWin;
-  const resolvedIframe = options.iframe;
-  if (!resolvedIframe) {
+  const mcp = options;
+  const { rpc, events } = mcp.transport;
+  if (!isRecord(options.iframe)) {
     throw new Error(
       "Embedded session host bridge requires an iframe for mcp-app handles.",
     );
   }
-  const iframe: EmbeddedSessionIframeLike = resolvedIframe;
+  const iframe = options.iframe;
+  const timeoutMs = mcp.teardownTimeoutMs ?? 1000;
+  if (
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < 1 ||
+    timeoutMs > 2147483647
+  )
+    throw new RangeError("Invalid teardownTimeoutMs");
+  const hostModes = mcp.availableDisplayModes?.slice();
+  if (
+    Boolean(hostModes) !== Boolean(mcp.requestDisplayMode) ||
+    (hostModes &&
+      (!hostModes.every(isDisplayMode) ||
+        !hostModes.includes(currentParams.displayMode)))
+  )
+    throw new TypeError(
+      "Display mode policy must include the current mode and a handler",
+    );
+  availableDisplayModes = hostModes;
+  currentHostContext = computeHostContext();
+  let modeRevision = 0;
+  let appModes: EmbedDisplayMode[] | undefined;
 
-  const mcpHandle: EmbedMcpAppSessionHandle = options.handle;
+  const mcpHandle = Object.freeze({ ...mcp.handle });
   const abortController = new AbortController();
 
   let disposed = false;
   let initialized = false;
+  let initializedWindow: EmbeddedSessionIframeContentWindowLike | null = null;
   let readyEmitted = false;
   let closedEmitted = false;
   let eventLoopStopped = false;
@@ -601,11 +693,17 @@ export function createEmbeddedSessionHostBridge(
     }
   }
 
-  function postToChild(message: unknown): void {
-    if (disposed) return;
+  function postToChild(message: unknown): boolean {
+    if (disposed) return false;
     const targetWindow = iframe.contentWindow;
-    if (!targetWindow) return;
-    targetWindow.postMessage(message, "*");
+    if (!targetWindow || (initialized && targetWindow !== initializedWindow))
+      return false;
+    try {
+      targetWindow.postMessage(message, "*");
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function applyIframeSizingStyles(): void {
@@ -642,11 +740,20 @@ export function createEmbeddedSessionHostBridge(
     ) {
       return;
     }
+    const modeOnly =
+      lastSentHostContext &&
+      lastSentHostContext.displayMode !== currentHostContext.displayMode &&
+      hostContextsEqual(
+        { ...lastSentHostContext, displayMode: currentHostContext.displayMode },
+        currentHostContext,
+      );
     lastSentHostContext = currentHostContext;
     postToChild({
       jsonrpc: "2.0",
       method: "ui/notifications/host-context-changed",
-      params: currentHostContext,
+      params: modeOnly
+        ? { displayMode: currentHostContext.displayMode }
+        : currentHostContext,
     });
   }
 
@@ -665,7 +772,7 @@ export function createEmbeddedSessionHostBridge(
       if (disposed || currentState.phase !== "initializing") {
         return;
       }
-      stopEventLoop();
+      lifecycle.dispose();
       setState({
         phase: "degraded",
         generation,
@@ -771,7 +878,7 @@ export function createEmbeddedSessionHostBridge(
   }
 
   function handleInitializeRequest(
-    id: string | number | null,
+    id: string | number,
     params: Record<string, unknown>,
   ): void {
     const requestedVersion = params["protocolVersion"];
@@ -793,10 +900,22 @@ export function createEmbeddedSessionHostBridge(
       });
       return;
     }
-    initialized = true;
+    const capabilities = params["appCapabilities"];
+    const modes = isRecord(capabilities)
+      ? capabilities["availableDisplayModes"]
+      : undefined;
+    if (modes !== undefined) {
+      if (!Array.isArray(modes) || !modes.every(isDisplayMode))
+        throw invalidParams();
+      if (!modes.includes(currentParams.displayMode))
+        throw new McpAppRpcError(-32000, "Unsupported initial display mode");
+      appModes = modes.slice();
+      availableDisplayModes = hostModes?.filter((mode) => modes.includes(mode));
+    }
     currentHostContext = computeHostContext();
     lastSentHostContext = currentHostContext;
-    postToChild({
+    initializedWindow = iframe.contentWindow;
+    initialized = postToChild({
       jsonrpc: "2.0",
       id,
       result: {
@@ -806,64 +925,171 @@ export function createEmbeddedSessionHostBridge(
         hostCapabilities: {
           serverTools: {},
           serverResources: {},
+          ...(mcp.onLog && { logging: {} }),
+          ...(mcp.openLink && { openLinks: {} }),
         },
       },
     });
-    enterReadyPhase();
+    if (initialized) enterReadyPhase();
   }
 
-  function forwardRpc(
+  function invalidParams() {
+    return new McpAppRpcError(-32602, "Invalid request parameters");
+  }
+
+  function reportError(cause: unknown) {
+    options.onError?.({
+      code: "BRIDGE_RPC_ERROR",
+      message: formatError(cause),
+      cause,
+    });
+  }
+
+  function updateControlParams(input: EmbedControlParamsInput) {
+    if (disposed) return;
+    if (input.displayMode !== undefined) {
+      const modes = availableDisplayModes ?? appModes;
+      if (modes && !modes.includes(input.displayMode))
+        throw new RangeError("Display mode not available");
+      modeRevision++;
+    }
+    currentParams = mergeControlParams(currentParams, input);
+    applyIframeSizingStyles();
+    pushHostContextIfChanged();
+  }
+
+  async function log(params: Record<string, unknown>) {
+    const { level, logger, data } = params;
+    if (
+      typeof level !== "string" ||
+      !LOG_LEVELS.has(level) ||
+      !("data" in params) ||
+      (logger !== undefined && typeof logger !== "string")
+    )
+      return;
+    try {
+      await mcp.onLog?.({
+        level: level as LoggingLevel,
+        ...(logger !== undefined && { logger }),
+        data,
+      });
+    } catch (error) {
+      if (!disposed) reportError(error);
+    }
+  }
+
+  async function handleRequest(
+    id: string | number,
     method: string,
-    id: string | number | null | undefined,
-    params: Record<string, unknown>,
-  ): void {
-    const payload: EmbedJsonRpcRequest =
-      id !== undefined
-        ? { jsonrpc: "2.0", id, method, params }
-        : { jsonrpc: "2.0", method, params };
-    void options.transport
-      .rpc(
-        {
-          embedId: mcpHandle.embedId,
-          payload,
-        },
-        { signal: abortController.signal },
-      )
-      .then(
-        (response) => {
-          if (disposed || id === undefined) {
-            return;
+    raw: unknown,
+  ) {
+    try {
+      const params = raw === undefined ? {} : raw;
+      if (!isRecord(params)) throw invalidParams();
+      if (method === "ui/initialize") {
+        if (initialized)
+          throw new McpAppRpcError(-32000, "Already initialized");
+        enterInitializingPhase();
+        handleInitializeRequest(id, params);
+        return;
+      }
+      if (!initialized && method !== "ping")
+        throw new McpAppRpcError(-32000, "View not initialized");
+      let result: Record<string, unknown> = {};
+      switch (method) {
+        case "ping":
+          break;
+        case "tools/call":
+        case "resources/read": {
+          const target = params[method === "tools/call" ? "name" : "uri"];
+          if (typeof target !== "string" || !target.trim())
+            throw invalidParams();
+          const { embedId, payload } = await rpc(
+            {
+              embedId: mcpHandle.embedId,
+              payload: { jsonrpc: "2.0", id, method, params },
+            },
+            { signal: abortController.signal },
+          );
+          if (embedId !== mcpHandle.embedId || payload.id !== id)
+            throw new Error("Mismatched embedded RPC response");
+          postToChild(payload);
+          return;
+        }
+        case "ui/update-model-context":
+          await binding.update(params);
+          break;
+        case "ui/message": {
+          if (mcp.allowMessages !== true)
+            throw new McpAppRpcError(-32000, "Messages disabled");
+          const content = params["content"];
+          if (
+            params["role"] !== "user" ||
+            !Array.isArray(content) ||
+            content.length !== 1 ||
+            !isText(content[0])
+          )
+            throw invalidParams();
+          await binding.message(content[0].text);
+          break;
+        }
+        case "ui/open-link": {
+          const url = params["url"];
+          if (
+            typeof url !== "string" ||
+            !/^https?:\/\//i.test(url) ||
+            !URL.canParse(url)
+          )
+            throw invalidParams();
+          if ((await mcp.openLink?.(url)) !== true)
+            throw new McpAppRpcError(-32000, "Link opening denied");
+          break;
+        }
+        case "ui/request-display-mode": {
+          const mode = params["mode"];
+          if (!isDisplayMode(mode)) throw invalidParams();
+          if (mcp.requestDisplayMode && availableDisplayModes?.includes(mode)) {
+            const revision = ++modeRevision;
+            const actual = await mcp.requestDisplayMode(mode);
+            if (
+              revision === modeRevision &&
+              availableDisplayModes.includes(actual)
+            )
+              updateControlParams({ displayMode: actual });
           }
-          postToChild(response.payload);
-        },
-        (error: unknown) => {
-          if (disposed) {
-            return;
-          }
-          const message = formatError(error);
-          options.onError?.({
-            code: "BRIDGE_RPC_ERROR",
-            message,
-            cause: error,
-          });
-          if (id !== undefined) {
-            postToChild({
-              jsonrpc: "2.0",
-              id,
-              error: {
-                code: -32603,
-                message,
-              },
-            });
-          }
-        },
-      );
+          result = { mode: currentParams.displayMode };
+          break;
+        }
+        default:
+          throw new McpAppRpcError(
+            -32601,
+            "Unsupported embedded session host method",
+          );
+      }
+      postToChild({ jsonrpc: "2.0", id, result });
+    } catch (cause) {
+      if (disposed) return;
+      const error =
+        cause instanceof McpAppRpcError
+          ? {
+              code: cause.code,
+              message: cause.message,
+              ...(cause.data !== undefined && { data: cause.data }),
+            }
+          : { code: -32603, message: formatError(cause) };
+      postToChild({ jsonrpc: "2.0", id, error });
+      if (!(cause instanceof McpAppRpcError)) reportError(cause);
+    }
   }
 
   function onMessage(event: McpAppMessageEventLike): void {
     if (disposed) return;
     const childWindow = iframe.contentWindow;
-    if (!childWindow || event.source !== childWindow) {
+    if (
+      !childWindow ||
+      event.source !== childWindow ||
+      (initialized && childWindow !== initializedWindow)
+    ) {
       return;
     }
     const data = event.data;
@@ -875,51 +1101,23 @@ export function createEmbeddedSessionHostBridge(
       return;
     }
 
-    if (currentState.phase === "mounting-http") {
-      enterInitializingPhase();
-    }
-
     const rawId = data["id"];
-    const hasValidId =
-      typeof rawId === "string" || typeof rawId === "number" || rawId === null;
+    if (
+      typeof rawId === "string" ||
+      (typeof rawId === "number" && Number.isFinite(rawId))
+    ) {
+      void handleRequest(rawId, method, data["params"]);
+      return;
+    }
+    if ("id" in data || !initialized) return;
     const params = isRecord(data["params"]) ? data["params"] : {};
-
-    if (method === "ui/initialize") {
-      if (hasValidId) {
-        handleInitializeRequest(rawId, params);
-      }
-      return;
-    }
-
-    if (method === "ui/notifications/initialized") {
-      if (initialized) {
-        enterReadyPhase();
-      }
-      return;
-    }
-
+    if (method === "notifications/message") void log(params);
     if (
       method === "ui/notifications/size-changed" ||
       method === "ui/size-changed"
     ) {
       handleChildSizeChanged(params);
       return;
-    }
-
-    if (FORWARDED_RPC_METHODS.has(method)) {
-      forwardRpc(method, hasValidId ? rawId : undefined, params);
-      return;
-    }
-
-    if (hasValidId) {
-      postToChild({
-        jsonrpc: "2.0",
-        id: rawId,
-        error: {
-          code: -32601,
-          message: `Unsupported embedded session host method "${method}".`,
-        },
-      });
     }
   }
 
@@ -960,7 +1158,7 @@ export function createEmbeddedSessionHostBridge(
 
     clearHttpMountTimer();
     clearInitHandshakeTimer();
-    stopEventLoop();
+    lifecycle.dispose();
     setState({
       phase: "degraded",
       generation,
@@ -1038,12 +1236,14 @@ export function createEmbeddedSessionHostBridge(
           { embedId: mcpHandle.embedId, afterSeq },
           limits,
         );
-        const response = await options.transport.events(req, {
+        const response = await events(req, {
           signal: abortController.signal,
         });
         if (isEventLoopStopped()) {
           break;
         }
+        if (response.embedId !== mcpHandle.embedId)
+          throw new Error("Mismatched embedded events response");
         if (response.seq > afterSeq) {
           afterSeq = response.seq;
         }
@@ -1054,7 +1254,7 @@ export function createEmbeddedSessionHostBridge(
           (entry) => entry.kind === "embed-revoked",
         );
         if (revokedEvent !== undefined) {
-          stopEventLoop();
+          lifecycle.dispose();
           options.onError?.({
             code: "EMBED_REVOKED",
             message: revokedEvent.reason,
@@ -1067,10 +1267,8 @@ export function createEmbeddedSessionHostBridge(
         }
 
         if (isTerminalStatus(response.snapshot.status)) {
-          stopEventLoop();
+          lifecycle.dispose();
           if (response.snapshot.status === "crashed") {
-            clearHttpMountTimer();
-            clearInitHandshakeTimer();
             setState({
               phase: "degraded",
               generation,
@@ -1108,9 +1306,7 @@ export function createEmbeddedSessionHostBridge(
         }
         const terminalErrorCode = extractTerminalEventErrorCode(error);
         if (terminalErrorCode !== null) {
-          clearHttpMountTimer();
-          clearInitHandshakeTimer();
-          stopEventLoop();
+          lifecycle.dispose();
           options.onError?.({
             code: terminalErrorCode,
             message: formatError(error),
@@ -1127,6 +1323,7 @@ export function createEmbeddedSessionHostBridge(
           message: formatError(error),
           cause: error,
         });
+        if (isEventLoopStopped()) break;
         await new Promise<void>((resolve) => {
           resolveEventRetry = resolve;
           eventRetryTimer = setTimeout(() => {
@@ -1138,6 +1335,33 @@ export function createEmbeddedSessionHostBridge(
       }
     }
   }
+
+  function stop() {
+    disposed = true;
+    clearHttpMountTimer();
+    clearInitHandshakeTimer();
+    clearSizeChangedTimer();
+    clearWidthDebounceTimer();
+    stopEventLoop();
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    mediaQueryList?.removeEventListener?.("change", onThemeMediaChange);
+    resolvedDoc?.removeEventListener("securitypolicyviolation", onCspViolation);
+    iframe.removeEventListener("load", onIframeLoad);
+    iframe.removeEventListener("error", onIframeError);
+    win.removeEventListener("message", onMessage);
+    binding.remove();
+    return initialized && iframe.contentWindow === initializedWindow
+      ? initializedWindow
+      : null;
+  }
+  const lifecycle = createTeardown(win, timeoutMs, stop, () => {
+    binding.release();
+  });
+  const binding = context.bind(mcpHandle.embedId, {
+    ...lifecycle,
+    onError: reportError,
+  });
 
   iframe.setAttribute("sandbox", "allow-scripts allow-forms");
   iframe.setAttribute("referrerpolicy", "no-referrer");
@@ -1176,7 +1400,7 @@ export function createEmbeddedSessionHostBridge(
     if (disposed || currentState.phase !== "mounting-http") {
       return;
     }
-    stopEventLoop();
+    lifecycle.dispose();
     setState({
       phase: "degraded",
       generation,
@@ -1200,30 +1424,10 @@ export function createEmbeddedSessionHostBridge(
     get hostContext() {
       return currentHostContext;
     },
-    updateControlParams(input: EmbedControlParamsInput): void {
-      if (disposed) return;
-      currentParams = mergeControlParams(currentParams, input);
-      applyIframeSizingStyles();
-      pushHostContextIfChanged();
-    },
-    dispose(): void {
-      if (disposed) return;
-      disposed = true;
-      clearHttpMountTimer();
-      clearInitHandshakeTimer();
-      clearSizeChangedTimer();
-      clearWidthDebounceTimer();
-      stopEventLoop();
-      resizeObserver?.disconnect();
-      resizeObserver = null;
-      mediaQueryList?.removeEventListener?.("change", onThemeMediaChange);
-      resolvedDoc?.removeEventListener(
-        "securitypolicyviolation",
-        onCspViolation,
-      );
-      iframe.removeEventListener("load", onIframeLoad);
-      iframe.removeEventListener("error", onIframeError);
-      win.removeEventListener("message", onMessage);
-    },
+    updateControlParams,
+    ...createToolNotifications(
+      (message) => initialized && postToChild(message),
+    ),
+    ...lifecycle,
   };
 }

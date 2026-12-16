@@ -242,6 +242,7 @@ export interface McpAppIpabHostExtension {
 export interface EmbeddedHostContextPayload {
   readonly theme: "light" | "dark";
   readonly displayMode: EmbedDisplayMode;
+  readonly availableDisplayModes?: readonly EmbedDisplayMode[];
   readonly containerDimensions: EmbeddedContainerDimensionsWire;
   readonly ipab: McpAppIpabHostExtension;
 }

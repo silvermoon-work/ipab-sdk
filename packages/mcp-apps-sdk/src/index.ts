@@ -30,6 +30,8 @@ export {
   type EmbeddedSessionTransport,
   type EmbeddedSessionWindowLike,
 } from "./embedded-session-host.js";
+export { McpAppRpcError } from "./view-context.js";
+export type { McpAppToolCallResult, McpAppViewClient } from "./view.js";
 export {
   DEFAULT_EMBED_AUTO_HEIGHT_SIZING,
   DEFAULT_EMBED_CONTROL_PARAMS,

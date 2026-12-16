@@ -595,7 +595,7 @@ describe(
 );
 
 describe(
-  "Model context single-bubble Markdown collapse",
+  "Model context normalization and multi-bubble passthrough",
   { tags: ["unit"] },
   () => {
     async function connectContextClient(modelContextDebounceMs = 50) {
@@ -663,7 +663,7 @@ describe(
       });
     });
 
-    it("TC-03: filters strictly empty text items and joins remaining items with double newlines", async () => {
+    it("TC-03: filters strictly empty text items and preserves multiple non-empty items independently in order", async () => {
       const { client, getContextParams } = await connectContextClient();
       await client.updateModelContext({
         content: [
@@ -678,7 +678,11 @@ describe(
       expect(sent).toHaveLength(1);
       expect("structuredContent" in sent[0]!).toBe(false);
       expect(sent[0]).toEqual({
-        content: [{ type: "text", text: "Section A\n\nSection B\n\n   " }],
+        content: [
+          { type: "text", text: "Section A" },
+          { type: "text", text: "Section B" },
+          { type: "text", text: "   " },
+        ],
       });
     });
 
@@ -823,7 +827,7 @@ describe(
       });
     });
 
-    it("TC-08: deduplicates semantically equivalent collapsed payloads and never suppresses clear payloads", async () => {
+    it("TC-08: deduplicates with item-boundary sensitivity and never suppresses clear payloads", async () => {
       vi.useFakeTimers();
       const { client, getContextParams } = await connectContextClient(50);
 
@@ -837,15 +841,31 @@ describe(
       await vi.advanceTimersByTimeAsync(50);
       await p1;
       expect(getContextParams()).toEqual([
-        { content: [{ type: "text", text: "A\n\nB" }] },
+        {
+          content: [
+            { type: "text", text: "A" },
+            { type: "text", text: "B" },
+          ],
+        },
       ]);
 
-      // Semantically equivalent payload is deduplicated
+      // Equivalent normalized multi-item payload is deduplicated
       await client.scheduleModelContext({
-        content: [{ type: "text", text: "A\n\nB" }],
+        content: [
+          { type: "text", text: "A" },
+          { type: "text", text: "B" },
+        ],
       });
       await vi.advanceTimersByTimeAsync(50);
       expect(getContextParams()).toHaveLength(1);
+
+      // Single joined item has different item boundaries and must NOT deduplicate
+      const pJoined = client.scheduleModelContext({
+        content: [{ type: "text", text: "A\n\nB" }],
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      await pJoined;
+      expect(getContextParams()).toHaveLength(2);
 
       // Clear payloads are never skipped by deduplication and reset lastSentContextKey
       const pClear1 = client.scheduleModelContext(null);
@@ -864,6 +884,12 @@ describe(
       await pResend;
 
       expect(getContextParams()).toEqual([
+        {
+          content: [
+            { type: "text", text: "A" },
+            { type: "text", text: "B" },
+          ],
+        },
         { content: [{ type: "text", text: "A\n\nB" }] },
         { content: [] },
         { content: [] },
@@ -966,6 +992,62 @@ describe(
       expect(getContextParams()[1]).toEqual({
         content: [{ type: "text", text: "later" }],
       });
+    });
+
+    it("preserves multiple content items independently and appends structuredContent as a final fenced JSON block", async () => {
+      vi.useFakeTimers();
+      const { client, getContextParams } = await connectContextClient(50);
+
+      const input = {
+        content: [
+          { type: "text" as const, text: "#1 Slide 3: Intro" },
+          { type: "text" as const, text: "" },
+          { type: "text" as const, text: "#2 Slide 5: Summary" },
+        ],
+        structuredContent: { selectedIds: ["s-3", "s-5"] },
+      };
+      const expected = {
+        content: [
+          { type: "text", text: "#1 Slide 3: Intro" },
+          { type: "text", text: "#2 Slide 5: Summary" },
+          {
+            type: "text",
+            text: '```json\n{\n  "selectedIds": [\n    "s-3",\n    "s-5"\n  ]\n}\n```',
+          },
+        ],
+      };
+
+      await client.updateModelContext(input);
+
+      const scheduledInput = {
+        content: [
+          { type: "text" as const, text: "#1 Block A" },
+          { type: "text" as const, text: "#2 Block B" },
+        ],
+        structuredContent: { count: 2 },
+      };
+      const scheduledExpected = {
+        content: [
+          { type: "text", text: "#1 Block A" },
+          { type: "text", text: "#2 Block B" },
+          {
+            type: "text",
+            text: '```json\n{\n  "count": 2\n}\n```',
+          },
+        ],
+      };
+      const pScheduled = client.scheduleModelContext(scheduledInput, {
+        debounceMs: 50,
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      await pScheduled;
+
+      const sent = getContextParams();
+      expect(sent).toHaveLength(2);
+      expect("structuredContent" in sent[0]!).toBe(false);
+      expect("structuredContent" in sent[1]!).toBe(false);
+      expect(sent[0]).toEqual(expected);
+      expect(sent[1]).toEqual(scheduledExpected);
     });
   },
 );

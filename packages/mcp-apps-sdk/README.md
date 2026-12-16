@@ -139,20 +139,25 @@ await view.updateModelContext({
 });
 ```
 
-#### Model Context Single-Bubble Markdown Collapse
+#### Model Context Normalization
 
-`updateModelContext` and `scheduleModelContext` automatically collapse `content`
-and `structuredContent` into a single `{ type: "text", text }` Markdown block on
-the `ui/update-model-context` wire payload and omit wire `structuredContent` (so
-hosts like VS Code render one concise attachment bubble instead of an extra
-`UI Data` bubble):
+`updateModelContext` and `scheduleModelContext` normalize `content` and
+`structuredContent` into `{ type: "text", text }` entries on the
+`ui/update-model-context` wire payload and never send wire `structuredContent`:
 
-- Non-empty `content` text items are preserved verbatim (without `trim()` or
-  heading prefixes) and joined with `"\n\n"`; strictly empty `""` items are
-  omitted.
-- When `structuredContent` is provided (including `{}`), it is formatted with
-  `JSON.stringify(structuredContent, null, 2)` inside a CommonMark fenced `json`
-  code block whose backtick fence length dynamically expands to avoid premature
-  closure, separated from any preceding text by `"\n\n"`.
+- A single non-empty `content` item combined with `structuredContent` collapses
+  into one Markdown text block (the verbatim text followed by `"\n\n"` and a
+  CommonMark fenced `json` code block formatted with
+  `JSON.stringify(structuredContent, null, 2)` and dynamically expanded backtick
+  fences), so hosts like VS Code render one concise attachment bubble instead of
+  an extra `UI Data` bubble.
+- Multiple non-empty `content` items are preserved verbatim (without `trim()` or
+  heading prefixes) as independent `{ type: "text", text }` entries in order
+  (rendered as separate context bubbles in hosts like VS Code); strictly empty
+  `""` items are omitted. If `structuredContent` is also supplied alongside
+  multiple items, it is appended as an additional fenced `json` text block (so
+  multi-bubble callers that want exactly _N_ bubbles should embed per-item
+  details in each `content[i].text` and omit top-level `structuredContent`).
 - Passing `null`, `{}`, `{ content: [] }`, or only empty text items sends the
-  clear payload `{ content: [] }` without deduplication suppression.
+  clear payload `{ content: [] }` without deduplication suppression. Each call
+  sends a full snapshot that replaces prior context.

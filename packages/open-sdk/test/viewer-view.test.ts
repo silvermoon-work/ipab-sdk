@@ -528,5 +528,145 @@ describe(
       expect("structuredContent" in viewerParams).toBe(false);
       expect("structuredContent" in editorParams).toBe(false);
     });
+
+    it("viewer and editor view runtimes consistently pass through multiple independent model context items without collapsing", async () => {
+      type Model = { readonly title: string };
+      const sharedInput = {
+        content: [
+          { type: "text" as const, text: "#1 Section: Overview" },
+          { type: "text" as const, text: "#2 Section: Architecture" },
+        ],
+      };
+      const expectedParams = {
+        content: [
+          { type: "text", text: "#1 Section: Overview" },
+          { type: "text", text: "#2 Section: Architecture" },
+        ],
+      };
+
+      // 1. Viewer runtime
+      const viewerHarness = setupHostHarness();
+      let viewerRuntime!: ViewerViewRuntime<Model>;
+      const viewerBooting = bootViewerView<Model>({
+        appInfo: { name: "doc-viewer-multi-ctx", version: "1.0.0" },
+        container: { textContent: null as string | null },
+        debounceMs: 0,
+        mount(_el, runtime) {
+          viewerRuntime = runtime;
+        },
+      });
+      const viewerInit = viewerHarness.lastSent();
+      viewerHarness.sendFromHost({
+        jsonrpc: "2.0",
+        id: viewerInit["id"],
+        result: { hostContext: {}, hostCapabilities: {} },
+      });
+      await vi.waitFor(() => {
+        expect(viewerHarness.lastSent()["method"]).toBe("tools/call");
+      });
+      viewerHarness.sendFromHost({
+        jsonrpc: "2.0",
+        id: viewerHarness.lastSent()["id"],
+        result: {
+          content: [],
+          structuredContent: {
+            model: { title: "README.md" },
+            meta: {
+              status: "open",
+              bundle: { cid: "bafyviewer", typeCid: "bafytype" },
+            },
+          },
+        },
+      });
+      const viewerHandle = await viewerBooting;
+
+      const viewerCtxPromise = viewerRuntime.scheduleModelContext(sharedInput, {
+        debounceMs: 0,
+      });
+      await vi.waitFor(() => {
+        expect(viewerHarness.lastSent()["method"]).toBe(
+          "ui/update-model-context",
+        );
+      });
+      const viewerCtxReq = viewerHarness.lastSent();
+      viewerHarness.sendFromHost({
+        jsonrpc: "2.0",
+        id: viewerCtxReq["id"],
+        result: {},
+      });
+      await viewerCtxPromise;
+      const viewerParams = viewerCtxReq["params"] as Record<string, unknown>;
+      viewerHandle.dispose();
+      vi.restoreAllMocks();
+
+      // 2. Editor runtime
+      const editorHarness = setupHostHarness();
+      let editorRuntime!: EditorViewRuntime<Model>;
+      const editorBooting = editorViewEntry.bootEditorView<Model>({
+        appInfo: { name: "doc-editor-multi-ctx", version: "1.0.0" },
+        container: { textContent: null as string | null },
+        debounceMs: 0,
+        mount(_el, runtime) {
+          editorRuntime = runtime;
+        },
+      });
+      const editorInit = editorHarness.lastSent();
+      editorHarness.sendFromHost({
+        jsonrpc: "2.0",
+        id: editorInit["id"],
+        result: { hostContext: {}, hostCapabilities: {} },
+      });
+      await vi.waitFor(() => {
+        expect(editorHarness.lastSent()["method"]).toBe("tools/call");
+      });
+      editorHarness.sendFromHost({
+        jsonrpc: "2.0",
+        id: editorHarness.lastSent()["id"],
+        result: {
+          content: [],
+          structuredContent: {
+            model: { title: "README.md" },
+            meta: {
+              revision: 0,
+              confirmedCid: "bafyeditor",
+              dirty: false,
+              readOnly: false,
+              status: "open",
+              target: {
+                uri: "ipab://local/readme",
+                writable: true,
+                baseCid: "bafyeditor",
+              },
+              pendingDraft: null,
+            },
+          },
+        },
+      });
+      const editorHandle = await editorBooting;
+
+      const editorCtxPromise = editorRuntime.scheduleModelContext(sharedInput, {
+        debounceMs: 0,
+      });
+      await vi.waitFor(() => {
+        expect(editorHarness.lastSent()["method"]).toBe(
+          "ui/update-model-context",
+        );
+      });
+      const editorCtxReq = editorHarness.lastSent();
+      editorHarness.sendFromHost({
+        jsonrpc: "2.0",
+        id: editorCtxReq["id"],
+        result: {},
+      });
+      await editorCtxPromise;
+      const editorParams = editorCtxReq["params"] as Record<string, unknown>;
+      editorHandle.dispose();
+
+      expect(viewerParams).toEqual(expectedParams);
+      expect(editorParams).toEqual(expectedParams);
+      expect(viewerParams).toEqual(editorParams);
+      expect("structuredContent" in viewerParams).toBe(false);
+      expect("structuredContent" in editorParams).toBe(false);
+    });
   },
 );

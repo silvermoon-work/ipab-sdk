@@ -523,22 +523,21 @@ export async function connectMcpAppView(
         }
       }
     }
-    const textPart = nonEmptyTexts.join("\n\n");
-    if (textPart === "" && params.structuredContent === undefined) {
+    if (nonEmptyTexts.length === 0 && params.structuredContent === undefined) {
       return { payload: { content: [] }, key: null };
     }
     const jsonPart =
       params.structuredContent !== undefined
         ? formatJsonCodeBlock(JSON.stringify(params.structuredContent, null, 2))
-        : "";
-    const text =
-      textPart !== "" && jsonPart !== ""
-        ? `${textPart}\n\n${jsonPart}`
-        : textPart !== ""
-          ? textPart
-          : jsonPart;
+        : undefined;
+    const texts =
+      jsonPart === undefined
+        ? nonEmptyTexts
+        : nonEmptyTexts.length === 1
+          ? [`${nonEmptyTexts[0]!}\n\n${jsonPart}`]
+          : [...nonEmptyTexts, jsonPart];
     const payload: Record<string, unknown> = {
-      content: [{ type: "text", text }],
+      content: texts.map((text) => ({ type: "text", text })),
     };
     return { payload, key: JSON.stringify(payload) };
   }

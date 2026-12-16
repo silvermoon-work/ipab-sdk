@@ -13,6 +13,7 @@ import {
 } from "@ipab/app-sdk";
 import { createIpabChannelTransport } from "@ipab/mcp-apps-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { gate, nextTurn, observe } from "./query-fixtures.js";
 import {
   defineEditor,
   defineViewer,
@@ -628,6 +629,98 @@ describe(
   "Shutdown negotiation lifecycle (TC-07, TC-08, TC-09, TC-11)",
   { tags: ["mock"] },
   () => {
+    it("veto and prepare keep a live poll; onShutdownRequest finalize and runner do not wait for a non-cooperative author", async () => {
+      const host = createShutdownHostFixture();
+      const blocker = gate();
+      let signal: AbortSignal | undefined;
+      const editor = defineEditor({
+        ...createNoteEditor(),
+        queries: {
+          watch_note: {
+            description: "Watch note",
+            input: z.object({}),
+            async execute(_model, _args, ctx) {
+              signal = ctx.signal;
+              await blocker.wait;
+              throw new Error("late author failure");
+            },
+          },
+        },
+      });
+      let veto = true;
+      const running = runEditor({
+        editor,
+        bundleCid: BUNDLE_CID,
+        context: host.context,
+        onShutdownRequest: () =>
+          veto
+            ? { accepted: false, code: "BUSY", reason: "still working" }
+            : undefined,
+      });
+      const outcome = observe(running);
+      const client = new Client({ name: "shutdown-poll", version: "1" });
+      await client.connect(createIpabChannelTransport(await host.channelReady));
+      const handler = await host.handlerReady;
+      const request = () =>
+        Promise.resolve(
+          handler(
+            createShutdownRequest("user_close", new AbortController().signal),
+          ),
+        );
+      const poll = observe(
+        client.callTool({ name: "watch_note", arguments: {} }),
+      );
+      try {
+        await nextTurn();
+        expect(signal?.aborted).toBe(false);
+        const refused = observe(request());
+        await nextTurn();
+        expect(refused.value).toMatchObject({ accepted: false, code: "BUSY" });
+        expect(signal?.aborted).toBe(false);
+        veto = false;
+        const accepted = observe(request());
+        await nextTurn();
+        expect(accepted.value).toMatchObject({
+          accepted: true,
+          code: "CLEAN_CLOSE",
+        });
+        expect(signal?.aborted).toBe(false);
+        expect(poll.status).toBe("pending");
+        if (!accepted.value?.accepted)
+          throw new Error("Expected accepted shutdown");
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const finalized = observe(Promise.resolve(accepted.value.finalize?.()));
+        // The host delays the terminal report by 10 ms, independently of the poll.
+        await vi.advanceTimersByTimeAsync(9);
+        expect(signal?.aborted).toBe(true);
+        expect(finalized.status).toBe("pending");
+        await vi.advanceTimersByTimeAsync(1);
+        await nextTurn();
+        await nextTurn();
+        expect(host.order).toContain("drainReports");
+        expect(finalized.status).toBe("fulfilled");
+        expect(poll.value).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: "Open session is closing" }],
+        });
+        expect(outcome.value).toMatchObject({
+          status: "closed",
+          bundleCid: BUNDLE_CID,
+        });
+        expect(host.submitBundleResult).toHaveBeenCalledTimes(1);
+        expect(host.getServerChannel()?.closed).toBe(true);
+      } finally {
+        blocker.release();
+        try {
+          if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(10);
+          await client.close();
+          await running;
+        } finally {
+          vi.useRealTimers();
+        }
+      }
+    });
+
     it("exports shutdown negotiation types across root, ./editor, and ./viewer subpaths", () => {
       expectTypeOf<EditorShutdownResult>().toEqualTypeOf<OpenSessionShutdownResult>();
       expectTypeOf<ViewerShutdownResult>().toEqualTypeOf<OpenSessionShutdownResult>();

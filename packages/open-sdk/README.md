@@ -211,7 +211,7 @@ read-only context (exported from the root, `/viewer`, and `/editor`):
 
 ```ts
 interface OpenQueryContext {
-  readonly signal?: AbortSignal;
+  readonly signal: AbortSignal;
   readonly sessionId: string | null;
   readonly revision: number;
 }
@@ -224,13 +224,14 @@ Older hosts and direct `createOpenSession` callers without an identity receive
 `sessionId: null`. A custom trusted host can pass its actual `sessionId` to
 `createOpenSession`; never substitute a consumer-generated identifier.
 
-The frozen context and isolated model copy are captured together **when the
-query reaches its execution slot**, not when it is requested. The existing
-session queue serializes queries, writes, save, draft actions, and close, and
-holds the slot until the asynchronous query finishes. Earlier writes are
-visible; later writes/save cannot overtake the query. A delayed response still
-describes that captured revision, not necessarily the latest UI revision when it
-arrives. Compare identities/revisions before displaying it as current.
+**Concurrency change:** the FIFO orders query snapshots, not query completion.
+It captures the frozen context and isolated model copy together after earlier
+writes finish. The handler then runs outside the queue. A long poll no longer
+blocks another query, an operator, save, or close. Writes and draft actions
+remain serialized. A delayed response describes the captured revision, not
+necessarily the latest UI revision. Compare identities/revisions before
+displaying it as current. If callbacks share external resources, order dependent
+operations explicitly rather than relying on the session to serialize them.
 
 Revision starts at zero (and remains zero in a Viewer), advances on accepted
 model-changing writes and successful draft restores (even if restored content is
@@ -239,11 +240,17 @@ save conflicts. It identifies the in-memory model, including unsaved edits; it
 is not a persisted CID or save count. It is local to this SDK session lifetime,
 not a cross-restart version. Managed session IDs are scoped to their host/state
 directory; a resumed SDK runtime starts its revision at zero again. Do not use
-this pair as a durable cross-runtime or cross-host cache key. Cancellation is
-checked before execution and after the callback returns: queued cancelled
-queries never run, and in-flight cancelled results are rejected even if the
-callback ignores its signal. Cancellation does not release the slot early or
-advance revision. Query authors should honor `signal`.
+this pair as a durable cross-runtime or cross-host cache key.
+
+`ctx.signal` is now required; supply it if constructing a context directly. Pass
+it to long-running I/O and release resources in `finally`. Caller cancellation
+affects only that query. Session abort or entry into `closing` cancels both
+queued and running queries. A veto or shutdown preparation alone does not cancel
+them. A failed close that reopens the session enables fresh queries without
+reviving cancelled ones. Cancellation rejects the query promptly, skips a queued
+handler and discards late results or failures. Close and negotiated shutdown
+still wait for accepted writes, **not** for query handlers that ignore
+cancellation. The SDK cannot stop external work on their behalf.
 
 For example, a domain snapshot query can return this exact application-defined
 shape without changing the native MCP result envelope:
@@ -272,16 +279,16 @@ viewport: a session may have several views/clients and queries may be headless.
 Reuse the same geometry/rendering pipeline for UI/SVG/PNG; this context supplies
 provenance, not rendering equivalence or acceptance evidence.
 
-This additive API does not expose Editor operations to Viewers and needs no
-`onSession` lifecycle hook. Existing callbacks ignoring the new fields and older
-channel implementations remain valid. Callers that invoke a query's `execute`
-directly must now supply the full context; standard session dispatch does so. To
-consume after review, release the updated App SDK types, Open SDK and CLI
-through the normal separately authorized release gates, then explicitly update
-the application's SDK dependency and run under a CLI carrying the channel
-identity passthrough. Upgrading only Open SDK on an older CLI yields `null`,
-which identity-required snapshots must reject. No version, dist-tag, consumer,
-or running Daemon is changed by this source update.
+Query context does not expose Editor operations to Viewers and needs no
+`onSession` lifecycle hook. Older channel implementations remain valid. Callers
+that invoke a query's `execute` directly must supply the full context, including
+`signal`; standard session dispatch does so. To consume after review, release
+the updated App SDK types, Open SDK and CLI through the normal separately
+authorized release gates, then explicitly update the application's SDK
+dependency and run under a CLI carrying the channel identity passthrough.
+Upgrading only Open SDK on an older CLI yields `null`, which identity-required
+snapshots must reject. No version, dist-tag, consumer, or running Daemon is
+changed by this source update.
 
 ### Native tool results and image arguments
 

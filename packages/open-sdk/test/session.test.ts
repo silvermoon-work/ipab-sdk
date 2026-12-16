@@ -15,6 +15,8 @@ import {
   type CallToolResult,
 } from "../src/declarations.js";
 import { imageInput, imageResult, pixel } from "./tool-fixtures.js";
+import { gate, nextTurn, observe } from "./query-fixtures.js";
+import { prepareOpenSessionShutdown } from "../src/shutdown-internal.js";
 import {
   createOpenSession,
   type OpenPendingDraft,
@@ -237,8 +239,631 @@ async function createFixture(
   };
 }
 
+async function concurrencySession(
+  options: { signal?: AbortSignal; withDraftHost?: boolean } = {},
+) {
+  const reads = gate(),
+    writes = gate(),
+    saves = gate();
+  const contexts: OpenQueryContext[] = [];
+  const models: Readonly<CounterModel>[] = [];
+  const order: string[] = [];
+  const editor = defineEditor({
+    name: "concurrent-counter",
+    version: "1.0.0",
+    model: modelSchema,
+    codecs: [
+      makeCodec({
+        async save(model, { bundle }) {
+          order.push("save-start");
+          await saves.wait;
+          order.push("save-end");
+          return { [bundle.manifest.entry]: toBytes(model) };
+        },
+      }),
+    ],
+    queries: {
+      inspect: {
+        description: "Read a counter snapshot",
+        input: z
+          .object({
+            key: z.string(),
+            wait: z.boolean().optional(),
+            fail: z.boolean().optional(),
+            cooperate: z.boolean().optional(),
+          })
+          .strict(),
+        async execute(model, input, ctx) {
+          contexts.push(ctx);
+          models.push(model);
+          order.push(input.key);
+          if (input.cooperate) {
+            const cancelled = gate();
+            const onAbort = () => {
+              order.push("cooperated");
+              cancelled.release();
+            };
+            ctx.signal.addEventListener("abort", onAbort, { once: true });
+            try {
+              await Promise.race([reads.wait, cancelled.wait]);
+              ctx.signal.throwIfAborted();
+            } finally {
+              ctx.signal.removeEventListener("abort", onAbort);
+            }
+          } else if (input.wait) await reads.wait;
+          if (input.fail) throw new Error("late failure");
+          return {
+            content: [],
+            structuredContent: {
+              key: input.key,
+              count: model.count,
+              revision: ctx.revision,
+              sessionId: ctx.sessionId,
+            },
+          };
+        },
+      },
+      broken: {
+        description: "Fail synchronously",
+        input: z.object({}),
+        execute() {
+          throw new Error("sync query failure");
+        },
+      },
+      invalid: {
+        description: "Malformed native result",
+        input: z.object({}),
+        execute: () =>
+          ({ content: "not an array" }) as unknown as CallToolResult,
+      },
+    },
+    operators: {
+      change: {
+        description: "Serialize counter changes",
+        input: z.object({ by: z.number(), wait: z.boolean().optional() }),
+        async apply(model, input) {
+          order.push(`start:${String(input.by)}`);
+          if (input.wait) await writes.wait;
+          order.push(`end:${String(input.by)}`);
+          return { model: { ...model, count: model.count + input.by } };
+        },
+      },
+    },
+  });
+  const fix = await createFixture({ editor, sessionId: "trusted", ...options });
+  const report = vi.fn<NonNullable<OpenStorage["reportOpenSession"]>>(
+    async () => {},
+  );
+  Object.assign(fix.storage, { reportOpenSession: report });
+  const published = vi.fn();
+  fix.session.subscribe(published);
+  async function cleanup() {
+    reads.release();
+    writes.release();
+    saves.release();
+    await nextTurn();
+    await fix.session.abort();
+  }
+  return {
+    ...fix,
+    reads,
+    writes,
+    saves,
+    contexts,
+    models,
+    order,
+    report,
+    published,
+    cleanup,
+  };
+}
+
+describe(
+  "FIFO query snapshots and independent execution",
+  { tags: ["unit"] },
+  () => {
+    it("overlaps two slow reads with a fast read, apply and save without sharing model or signal", async () => {
+      const f = await concurrencySession();
+      const { session } = f;
+      try {
+        const a = observe(session.query("inspect", { key: "A", wait: true }));
+        const b = observe(session.query("inspect", { key: "B", wait: true }));
+        await nextTurn();
+        expect(f.order).toEqual(["A", "B"]);
+        expect(f.models[0]).not.toBe(f.models[1]);
+        expect(f.contexts[0]?.signal).toBeInstanceOf(AbortSignal);
+        expect(f.contexts[0]?.signal).not.toBe(f.contexts[1]?.signal);
+        expect(f.contexts.every(Object.isFrozen)).toBe(true);
+        Object.assign(f.models[0]!, { label: "private" });
+        expect(f.models[1]).toEqual(initialModel);
+        expect(session.model).toEqual(initialModel);
+        const fast = observe(session.query("inspect", { key: "fast" }));
+        await nextTurn();
+        expect(fast.value?.structuredContent).toEqual({
+          key: "fast",
+          sessionId: "trusted",
+          revision: 0,
+          count: 0,
+        });
+        expect(f.published).not.toHaveBeenCalled();
+        expect(f.report).not.toHaveBeenCalled();
+        f.saves.release();
+        const change = observe(session.apply("change", { by: 3 }));
+        const saved = observe(session.save());
+        await nextTurn();
+        expect(change.status).toBe("fulfilled");
+        expect(saved.value).toMatchObject({ status: "saved", revision: 1 });
+        expect(session.dirty).toBe(false);
+        expect([a.status, b.status]).toEqual(["pending", "pending"]);
+        f.reads.release();
+        await nextTurn();
+        for (const result of [a, b])
+          expect(result.value?.structuredContent).toMatchObject({
+            revision: 0,
+            count: 0,
+          });
+        expect(f.published).toHaveBeenCalledTimes(2);
+        expect(f.report).toHaveBeenCalledTimes(2);
+        expect(session.model.count).toBe(3);
+      } finally {
+        await f.cleanup();
+      }
+    });
+
+    it("captures W1 → Q1 → save → W2 → Q2 in FIFO order, not completion order", async () => {
+      const f = await concurrencySession();
+      const { session } = f;
+      try {
+        const first = observe(session.apply("change", { by: 1, wait: true }));
+        const args = { key: "Q1", wait: true };
+        const q1 = observe(session.query("inspect", args));
+        args.key = "changed";
+        args.wait = false;
+        const save = observe(session.save());
+        const afterSave = observe(
+          session.query("inspect", { key: "after-save" }),
+        );
+        const second = observe(session.apply("change", { by: 4 }));
+        const q2 = observe(session.query("inspect", { key: "Q2" }));
+        await nextTurn();
+        expect(f.order).toEqual(["start:1"]);
+        expect(session.revision).toBe(0);
+        f.writes.release();
+        await nextTurn();
+        expect(first.status).toBe("fulfilled");
+        expect(f.order).toContain("Q1");
+        expect(f.order).toContain("save-start");
+        expect(f.order).not.toContain("start:4");
+        expect(f.order).not.toContain("after-save");
+        expect(session.confirmedCid).toBe(initialCid);
+        f.saves.release();
+        await nextTurn();
+        expect(save.value).toMatchObject({
+          status: "saved",
+          bundleCid: "bafy-derived-1",
+          revision: 1,
+        });
+        expect(afterSave.value?.structuredContent).toMatchObject({
+          revision: 1,
+          count: 1,
+        });
+        expect(second.status).toBe("fulfilled");
+        expect(q2.value?.structuredContent).toMatchObject({
+          revision: 2,
+          count: 5,
+        });
+        expect(f.order.indexOf("save-end")).toBeLessThan(
+          f.order.indexOf("start:4"),
+        );
+        expect(q1.status).toBe("pending");
+        expect(f.contexts[0]?.signal.aborted).toBe(false);
+        f.reads.release();
+        await nextTurn();
+        expect(q1.value?.structuredContent).toEqual({
+          key: "Q1",
+          count: 1,
+          revision: 1,
+          sessionId: "trusted",
+        });
+        expect(session.dirty).toBe(true);
+        const bad = observe(session.apply("change", { by: -100 }));
+        const valid = await session.query("inspect", { key: "after-failure" });
+        expect(bad.status).toBe("rejected");
+        expect(valid.structuredContent).toMatchObject({
+          revision: 2,
+          count: 5,
+        });
+      } finally {
+        await f.cleanup();
+      }
+    });
+
+    it("rejects invalid arguments, synchronous failures and bad results independently of a long read", async () => {
+      const f = await concurrencySession();
+      const { session } = f;
+      try {
+        const slow = observe(
+          session.query("inspect", { key: "slow", wait: true }),
+        );
+        const invalid = observe(session.query("inspect", { key: 123 }));
+        const broken = observe(session.query("broken", {}));
+        const malformed = observe(session.query("invalid", {}));
+        const fast = observe(session.query("inspect", { key: "fast" }));
+        await nextTurn();
+        expect(invalid.status).toBe("rejected");
+        expect(broken.error).toEqual(new Error("sync query failure"));
+        expect(malformed.status).toBe("rejected");
+        expect(fast.status).toBe("fulfilled");
+        expect(slow.status).toBe("pending");
+        expect(f.order).toEqual(["slow", "fast"]);
+        expect(f.report).not.toHaveBeenCalled();
+        expect(f.published).not.toHaveBeenCalled();
+      } finally {
+        await f.cleanup();
+      }
+    });
+
+    it("rejects a queued cancellation before releasing a preceding write, never executing that query", async () => {
+      const f = await concurrencySession();
+      const controller = new AbortController(),
+        reason = new Error("caller left");
+      try {
+        const write = observe(f.session.apply("change", { by: 2, wait: true }));
+        const queued = observe(
+          f.session.query("inspect", { key: "cancelled" }, controller.signal),
+        );
+        await nextTurn();
+        controller.abort(reason);
+        const pre = observe(
+          f.session.query("inspect", { key: "pre" }, controller.signal),
+        );
+        await nextTurn();
+        expect(pre.error).toBe(reason);
+        expect(queued.error).toBe(reason);
+        expect(write.status).toBe("pending");
+        f.writes.release();
+        const next = await f.session.query("inspect", { key: "next" });
+        expect(next.structuredContent).toMatchObject({ revision: 1, count: 2 });
+        expect(f.order).toEqual(["start:2", "end:2", "next"]);
+      } finally {
+        await f.cleanup();
+      }
+    });
+
+    it.each(["cooperate", "resolve", "reject"])(
+      "cancels just one running query and discards its late %s",
+      async (end) => {
+        const f = await concurrencySession();
+        const controller = new AbortController(),
+          reason = new Error("cancel one");
+        try {
+          const first = observe(
+            f.session.query(
+              "inspect",
+              {
+                key: "first",
+                wait: true,
+                cooperate: end === "cooperate",
+                fail: end === "reject",
+              },
+              controller.signal,
+            ),
+          );
+          const other = observe(
+            f.session.query("inspect", { key: "other", wait: true }),
+          );
+          await nextTurn();
+          controller.abort(reason);
+          await nextTurn();
+          expect(first.error).toBe(reason);
+          expect(f.contexts[0]?.signal.reason).toBe(reason);
+          expect(f.contexts[1]?.signal.aborted).toBe(false);
+          expect(other.status).toBe("pending");
+          if (end === "cooperate") expect(f.order).toContain("cooperated");
+          f.reads.release();
+          await nextTurn();
+          expect(other.status).toBe("fulfilled");
+          expect(first.error).toBe(reason);
+          expect(f.published).not.toHaveBeenCalled();
+          expect(f.report).not.toHaveBeenCalled();
+        } finally {
+          await f.cleanup();
+        }
+      },
+    );
+  },
+);
+
+describe("query cancellation and closing epochs", { tags: ["unit"] }, () => {
+  it.each([
+    "close",
+    "suspendAndClose",
+    "negotiateShutdown",
+    "abort",
+    "external",
+  ] as const)(
+    "%s settles queries and session.closed while the handler ignores cancellation",
+    async (end) => {
+      const lifetime = new AbortController();
+      const f = await concurrencySession({
+        signal: lifetime.signal,
+        withDraftHost: true,
+      });
+      const { session } = f;
+      try {
+        f.saves.release();
+        await session.apply("change", { by: 1 });
+        const query = observe(
+          session.query("inspect", { key: "long", wait: true, fail: true }),
+        );
+        const closed = observe(session.closed);
+        await nextTurn();
+        const signal = f.contexts[0]!.signal;
+        expect(signal.aborted).toBe(false);
+        const reason = new Error("host interrupted");
+        if (end === "external") lifetime.abort(reason);
+        const result = observe<unknown>(
+          end === "external" ? session.closed : session[end](),
+        );
+        if (end === "close" || end === "suspendAndClose") {
+          expect(session.status).toBe("closing");
+          expect(signal.aborted).toBe(true);
+          await expect(
+            session.query("inspect", { key: "too late" }),
+          ).rejects.toThrow("Open session is closing");
+        }
+        await nextTurn();
+        expect(signal.aborted).toBe(true);
+        expect(query.error).toBe(signal.reason);
+        const aborted = end === "external" || end === "abort";
+        if (end === "external") expect(query.error).toBe(reason);
+        else
+          expect(query.error).toEqual(
+            new Error(
+              aborted ? "Open session aborted" : "Open session is closing",
+            ),
+          );
+        const outcome = aborted
+          ? { status: "aborted" }
+          : { status: "closed", bundleCid: initialCid, revision: 1 };
+        expect(result.value).toMatchObject(outcome);
+        expect(closed.value).toEqual(outcome);
+        expect(f.submit).toHaveBeenCalledTimes(aborted ? 0 : 1);
+        expect(f.saveOpenDraft).toHaveBeenCalledTimes(
+          end === "suspendAndClose" || end === "negotiateShutdown" ? 1 : 0,
+        );
+        await expect(
+          session.query("inspect", { key: "terminal" }),
+        ).rejects.toThrow(`Open session is ${outcome.status}`);
+        const reports = f.report.mock.calls.length;
+        f.reads.release();
+        await nextTurn();
+        expect(f.contexts).toHaveLength(1);
+        expect(f.published).toHaveBeenCalledTimes(1);
+        expect(f.report).toHaveBeenCalledTimes(reports);
+        expect(f.submit).toHaveBeenCalledTimes(aborted ? 0 : 1);
+      } finally {
+        await f.cleanup();
+      }
+    },
+  );
+
+  it("close aborts active and queued snapshots synchronously but drains accepted writes once despite reentry", async () => {
+    const f = await concurrencySession();
+    const { session } = f;
+    try {
+      const active = observe(
+        session.query("inspect", { key: "running", wait: true }),
+      );
+      await nextTurn();
+      const signal = f.contexts[0]!.signal;
+      let reentered: ReturnType<typeof session.close> | undefined;
+      signal.addEventListener(
+        "abort",
+        () => {
+          reentered = session.close();
+        },
+        { once: true },
+      );
+      const write = observe(session.apply("change", { by: 2, wait: true }));
+      const save = observe(session.save());
+      const queued = observe(session.query("inspect", { key: "never" }));
+      await nextTurn();
+      const closing = session.close();
+      const outcome = observe(closing);
+      expect(signal.aborted).toBe(true);
+      expect(reentered).toBe(closing);
+      expect(session.close()).toBe(closing);
+      await nextTurn();
+      expect(active.error).toBe(signal.reason);
+      expect(queued.error).toEqual(new Error("Open session is closing"));
+      expect(write.status).toBe("pending");
+      expect(f.submit).not.toHaveBeenCalled();
+      f.writes.release();
+      await nextTurn();
+      expect(write.status).toBe("fulfilled");
+      expect(save.status).toBe("pending");
+      expect(outcome.status).toBe("pending");
+      f.saves.release();
+      await nextTurn();
+      expect(save.value).toMatchObject({ status: "saved", revision: 1 });
+      expect(outcome.value).toEqual({
+        status: "closed",
+        bundleCid: "bafy-derived-1",
+        revision: 1,
+      });
+      expect(f.submit).toHaveBeenCalledTimes(1);
+      expect(f.submit.mock.calls[0]?.[0]).toBe("bafy-derived-1");
+      expect(f.order).not.toContain("never");
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  it("does not abort on a queued negotiation or refusal before entering closing", async () => {
+    const f = await concurrencySession();
+    try {
+      const query = observe(
+        f.session.query("inspect", { key: "hold", wait: true }),
+      );
+      await nextTurn();
+      const write = observe(f.session.apply("change", { by: 1, wait: true }));
+      const negotiation = observe(f.session.negotiateShutdown());
+      await nextTurn();
+      expect(negotiation.status).toBe("pending");
+      expect(f.contexts[0]?.signal.aborted).toBe(false);
+      f.writes.release();
+      await nextTurn();
+      expect(write.status).toBe("fulfilled");
+      expect(negotiation.value).toMatchObject({
+        status: "rejected",
+        code: "UNSAVED_CHANGES",
+      });
+      expect(f.session.status).toBe("open");
+      expect(f.contexts[0]?.signal.aborted).toBe(false);
+      f.reads.release();
+      await nextTurn();
+      expect(query.value?.structuredContent).toMatchObject({
+        count: 0,
+        revision: 0,
+      });
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  it("prepare stages once without cancelling queries; final negotiation reuses the draft", async () => {
+    const f = await concurrencySession({ withDraftHost: true });
+    try {
+      f.saves.release();
+      await f.session.apply("change", { by: 2 });
+      const query = observe(
+        f.session.query("inspect", { key: "hold", wait: true }),
+      );
+      await nextTurn();
+      const prepared = observe(prepareOpenSessionShutdown(f.session));
+      await nextTurn();
+      expect(prepared.value).toEqual({ status: "ready", draftSuspended: true });
+      expect(f.contexts[0]?.signal.aborted).toBe(false);
+      const read = observe(
+        f.session.query("inspect", { key: "during-prepare" }),
+      );
+      await nextTurn();
+      expect(read.status).toBe("fulfilled");
+      const result = observe(f.session.negotiateShutdown());
+      await nextTurn();
+      expect(result.value).toMatchObject({
+        status: "closed",
+        draftSuspended: true,
+      });
+      expect(query.error).toEqual(new Error("Open session is closing"));
+      expect(f.saveOpenDraft).toHaveBeenCalledTimes(1);
+      expect(f.submit).toHaveBeenCalledTimes(1);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  it("does not reopen a closing epoch if lifetime abort wins over a late submit failure", async () => {
+    const lifetime = new AbortController();
+    const f = await concurrencySession({ signal: lifetime.signal });
+    const submitGate = gate();
+    try {
+      f.submit.mockImplementationOnce(async () => {
+        await submitGate.wait;
+        throw new Error("submit lost");
+      });
+      const query = observe(
+        f.session.query("inspect", { key: "old", wait: true }),
+      );
+      await nextTurn();
+      const closing = observe(f.session.close());
+      await nextTurn();
+      expect(f.submit).toHaveBeenCalledTimes(1);
+      expect(query.error).toEqual(new Error("Open session is closing"));
+      lifetime.abort(new Error("external abort"));
+      const terminal = observe(f.session.closed);
+      submitGate.release();
+      await nextTurn();
+      expect(closing.status).toBe("rejected");
+      expect(terminal.value).toEqual({ status: "aborted" });
+      expect(f.session.status).toBe("aborted");
+      await expect(
+        f.session.query("inspect", { key: "forbidden" }),
+      ).rejects.toThrow("Open session is aborted");
+      expect(f.contexts).toHaveLength(1);
+      expect(f.submit).toHaveBeenCalledTimes(1);
+    } finally {
+      submitGate.release();
+      await f.cleanup();
+    }
+  });
+
+  it.each(["submit", "draft", "cancel"])(
+    "starts a fresh query epoch after %s failure without reviving the old handler",
+    async (mode) => {
+      const f = await concurrencySession({ withDraftHost: true });
+      const { session } = f;
+      const controller = new AbortController();
+      try {
+        if (mode === "submit")
+          f.submit.mockRejectedValueOnce(new Error("submit failed"));
+        else await session.apply("change", { by: 2 });
+        if (mode === "draft")
+          f.saveOpenDraft.mockRejectedValueOnce(new Error("draft failed"));
+        const old = observe(
+          session.query("inspect", { key: "old", wait: true, fail: true }),
+        );
+        await nextTurn();
+        const firstSignal = f.contexts[0]!.signal;
+        const failed = observe<unknown>(
+          mode === "submit"
+            ? session.close()
+            : session.negotiateShutdown({ signal: controller.signal }),
+        );
+        await nextTurn();
+        expect(firstSignal.aborted).toBe(true);
+        expect(old.error).toBe(firstSignal.reason);
+        if (mode === "cancel")
+          controller.abort(new Error("negotiation cancelled"));
+        f.saves.release();
+        await nextTurn();
+        if (mode === "submit")
+          expect(failed.error).toEqual(new Error("submit failed"));
+        else
+          expect(failed.value).toMatchObject({
+            status: "rejected",
+            code: mode === "draft" ? "DRAFT_SAVE_FAILED" : "ABORTED",
+          });
+        expect(session.status).toBe("open");
+        const fresh = observe(session.query("inspect", { key: "fresh" }));
+        await nextTurn();
+        expect(fresh.status).toBe("fulfilled");
+        expect(f.contexts[1]?.signal).not.toBe(firstSignal);
+        expect(f.contexts[1]?.signal.aborted).toBe(false);
+        f.reads.release();
+        await nextTurn();
+        expect(old.error).toBe(firstSignal.reason);
+        expect(f.contexts).toHaveLength(2);
+        expect(await session.close()).toMatchObject({
+          status: "closed",
+          bundleCid: initialCid,
+        });
+        expect(f.submit).toHaveBeenCalledTimes(mode === "submit" ? 2 : 1);
+      } finally {
+        await f.cleanup();
+      }
+    },
+  );
+});
+
 describe("multimodal IO contracts", { tags: ["unit"] }, () => {
   it("TC-01: exposes exact native Query and Operator contracts", () => {
+    expectTypeOf<OpenQueryContext>().toEqualTypeOf<{
+      readonly signal: AbortSignal;
+      readonly sessionId: string | null;
+      readonly revision: number;
+    }>();
     expectTypeOf<
       ReturnType<ViewerQuery<CounterModel>["execute"]>
     >().toEqualTypeOf<CallToolResult | Promise<CallToolResult>>();
@@ -317,9 +942,12 @@ describe("multimodal IO contracts", { tags: ["unit"] }, () => {
       const saving = session.save();
       const writing = session.apply("increment", { amount: 1 });
       const next = session.query("snapshot", { wait: false });
-      expect(save).not.toHaveBeenCalled();
-      expect(session.revision).toBe(1);
-      release.resolve();
+      try {
+        expect(save).not.toHaveBeenCalled();
+        expect(session.revision).toBe(1);
+      } finally {
+        release.resolve();
+      }
       expect((await snapshot).structuredContent).toEqual({
         sessionId: "s42",
         revision: 1,
@@ -374,17 +1002,20 @@ describe("multimodal IO contracts", { tags: ["unit"] }, () => {
       const queued = session.query("snapshot", {}, controller.signal);
       const queuedRejected = expect(queued).rejects.toThrow("cancel snapshot");
       const writing = session.apply("increment", { amount: 1 });
-      controller.abort(new Error("cancel snapshot"));
-      release.resolve();
+      try {
+        controller.abort(new Error("cancel snapshot"));
+      } finally {
+        release.resolve();
+      }
       await Promise.all([rejected, queuedRejected, writing]);
       expect(contexts).toHaveLength(1);
       expect(contexts[0]?.sessionId).toBeNull();
-      expect(contexts[0]?.signal?.aborted).toBe(true);
+      expect(contexts[0]?.signal.aborted).toBe(true);
       expect((await session.query("snapshot", {})).structuredContent).toEqual({
         count: 1,
         revision: 1,
       });
-      expect(contexts[1]?.signal?.aborted).toBe(false);
+      expect(contexts[1]?.signal.aborted).toBe(false);
       await Promise.all([session.abort(), base.session.abort()]);
     });
   });

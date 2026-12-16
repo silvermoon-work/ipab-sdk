@@ -24,6 +24,7 @@ import {
   type OpenTargetInfo,
 } from "../src/session.js";
 import { imageInput, imageResult, pixel } from "./tool-fixtures.js";
+import { gate, nextTurn, observe } from "./query-fixtures.js";
 
 const INPUT_CID = "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
 const DRAFT_CID = "bafyreig6xv5w6b3p7v3y7b7e5p3s5u5v5w5x5y5z5a5b5c5d5e5f5g5h5i";
@@ -217,6 +218,92 @@ async function setupServerClient(
 }
 
 describe("native multimodal MCP bindings", { tags: ["mock"] }, () => {
+  it.each([true, false])(
+    "runs overlapping snapshot tools without blocking reads or writes (viewer=%s)",
+    async (viewer) => {
+      const base = makeEditor();
+      const blocker = gate();
+      const entered: string[] = [];
+      const definition = defineEditor({
+        ...base,
+        queries: {
+          ...base.queries,
+          await_update: {
+            description: "Hold one snapshot",
+            input: z.object({ key: z.string() }),
+            async execute(model, input, ctx) {
+              entered.push(input.key);
+              await blocker.wait;
+              return {
+                content: [],
+                structuredContent: {
+                  title: model.title,
+                  revision: ctx.revision,
+                  key: input.key,
+                },
+              };
+            },
+          },
+          fail_fast: {
+            description: "Synchronous author error",
+            input: z.object({}),
+            execute() {
+              throw new Error("author failed");
+            },
+          },
+        },
+      });
+      const h = await setupServerClient({ viewer, definition });
+      const call = (name: string, args: Record<string, unknown> = {}) =>
+        h.client.callTool({ name, arguments: args });
+      const reads = ["a", "b"].map((key) => call("await_update", { key }));
+      const held = observe(Promise.all(reads));
+      try {
+        const tools = (await h.client.listTools()).tools;
+        expect(
+          tools.find((tool) => tool.name === "await_update")?.annotations
+            ?.readOnlyHint,
+        ).toBe(true);
+        if (viewer)
+          for (const tool of ["set_title", "save", "session_suspend"])
+            expect(tools.some((t) => t.name === tool)).toBe(false);
+        const fast = observe(call("read_summary"));
+        const error = observe(call("fail_fast"));
+        await nextTurn();
+        expect(entered).toEqual(["a", "b"]);
+        expect(fast.value?.structuredContent).toEqual({
+          summary: "Title: initial",
+        });
+        expect(error.value).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: "author failed" }],
+        });
+        if (!viewer) {
+          const change = observe(call("set_title", { title: "changed" }));
+          await nextTurn();
+          expect(change.value).toEqual({ content: [] });
+          const saved = observe(call("save"));
+          await nextTurn();
+          expect(saved.value?.structuredContent).toMatchObject({
+            status: "saved",
+            revision: 1,
+            bundleCid: "bafy-mcp-1",
+          });
+        }
+        expect(held.status).toBe("pending");
+        blocker.release();
+        await nextTurn();
+        expect(held.value?.map((result) => result.structuredContent)).toEqual(
+          ["a", "b"].map((key) => ({ title: "initial", revision: 0, key })),
+        );
+      } finally {
+        blocker.release();
+        await Promise.allSettled(reads);
+        await h.cleanup();
+      }
+    },
+  );
+
   it.each(["arguments", "result", "metadata"] as const)(
     "TC-04/05: enforces the full %s budget over MCP with bounded payload-free errors",
     async (location) => {

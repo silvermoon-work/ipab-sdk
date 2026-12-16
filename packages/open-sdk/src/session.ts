@@ -286,7 +286,28 @@ export interface CreateOpenSessionOptions<Model> {
   readonly onDiagnostic?: (message: string) => void;
 }
 
-/** One serial queue linearizes all queries, operators, saves, draft actions, and closes. */
+/** Stop waiting even when a queued snapshot or a running author callback cannot stop. */
+async function waitForQuery(
+  task: Promise<CallToolResult>,
+  signal: AbortSignal,
+): Promise<CallToolResult> {
+  let cancel!: () => void;
+  const cancelled = new Promise<void>((resolve) => {
+    cancel = () => {
+      resolve();
+    };
+  });
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    const result = await Promise.race([task, cancelled]);
+    if (result === undefined) signal.throwIfAborted();
+    return task;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
+/** Serialize writes and query snapshots, not asynchronous query handlers. */
 export async function createOpenSession<Model>(
   options: CreateOpenSessionOptions<Model>,
 ): Promise<OpenSession<Model>> {
@@ -376,6 +397,7 @@ export async function createOpenSession<Model>(
   let stagedDraft:
     { readonly revision: number; readonly confirmedCid: string } | undefined;
   const lifetime = new AbortController();
+  let queryEpoch = new AbortController();
   const listeners = new Set<(value: OpenSessionState<Model>) => void>();
   let resolveClosed!: (value: OpenSessionOutcome) => void;
   const closed = new Promise<OpenSessionOutcome>((resolve) => {
@@ -465,7 +487,7 @@ export async function createOpenSession<Model>(
     ]);
   }
 
-  function enqueue<T>(operation: () => Promise<T>): Promise<T> {
+  function enqueue<T>(operation: () => T | Promise<T>): Promise<T> {
     const task = queue.then(operation);
     queue = task.then(
       () => {},
@@ -601,22 +623,37 @@ export async function createOpenSession<Model>(
     return derivedCid;
   }
 
-  function abortSession(): Promise<OpenSessionOutcome> {
+  function abortSession(
+    reason: unknown = new Error("Open session aborted"),
+  ): Promise<OpenSessionOutcome> {
     if (outcome) return Promise.resolve(outcome);
     if (aborting) return aborting;
-    lifetime.abort(new Error("Open session aborted"));
     status = "aborted";
     aborting = enqueue(async () => {
       const done = complete({ status: "aborted" });
       await drainReports();
       return done;
     });
+    lifetime.abort(reason);
     return aborting;
   }
 
   function onExternalAbort(): void {
-    lifetime.abort(options.signal?.reason);
-    void abortSession();
+    void abortSession(options.signal?.reason);
+  }
+
+  function beginClosing(): void {
+    if (status === "closing") return;
+    status = "closing";
+    void scheduleReport();
+    queryEpoch.abort(new Error("Open session is closing"));
+  }
+
+  function reopen(): void {
+    if (outcome || closing || lifetime.signal.aborted) return;
+    queryEpoch = new AbortController();
+    status = "open";
+    void scheduleReport();
   }
 
   function runClose(
@@ -632,9 +669,8 @@ export async function createOpenSession<Model>(
     if (status !== "open" && status !== "closing") {
       return Promise.reject(new Error(`Open session is ${status}`));
     }
-    status = "closing";
-    void scheduleReport();
     closing = enqueue(async () => {
+      if (outcome?.status === "closed") return outcome;
       const sig = operationSignal(request.signal);
       sig.throwIfAborted();
       let suspendedDraft = false;
@@ -681,14 +717,11 @@ export async function createOpenSession<Model>(
       return done;
     }).catch((error: unknown) => {
       closing = undefined;
-      if (lifetime.signal.aborted) {
-        void abortSession();
-      } else {
-        status = "open";
-        void scheduleReport();
-      }
+      reopen();
       throw error;
     });
+    // Publish the shared promise before query abort listeners can re-enter close().
+    beginClosing();
     return closing;
   }
 
@@ -865,8 +898,7 @@ export async function createOpenSession<Model>(
           reason: SHUTDOWN_UNSAVED_CHANGES_REASON,
         };
       }
-      status = "closing";
-      void scheduleReport();
+      beginClosing();
       try {
         if (dirtyNow) {
           const alreadyStaged =
@@ -879,8 +911,7 @@ export async function createOpenSession<Model>(
             );
             const draftCid = await deriveCurrentBundle(value, sig);
             if (isAborted(sig)) {
-              status = "open";
-              void scheduleReport();
+              reopen();
               return {
                 status: "rejected",
                 code: "ABORTED",
@@ -899,8 +930,7 @@ export async function createOpenSession<Model>(
           }
         }
         if (isAborted(sig)) {
-          status = "open";
-          void scheduleReport();
+          reopen();
           return {
             status: "rejected",
             code: "ABORTED",
@@ -910,6 +940,7 @@ export async function createOpenSession<Model>(
         const finalCid = confirmedCid;
         const finalRevision = revision;
         await options.storage.submit(finalCid, { signal: sig });
+        lifetime.signal.throwIfAborted();
         lastDraftSuspended = dirtyNow;
         complete({
           status: "closed",
@@ -932,8 +963,7 @@ export async function createOpenSession<Model>(
             reason: SHUTDOWN_ABORTED_REASON,
           };
         }
-        status = "open";
-        void scheduleReport();
+        reopen();
         if (isAborted(sig) || isAbortError(error)) {
           return {
             status: "rejected",
@@ -998,25 +1028,36 @@ export async function createOpenSession<Model>(
       const parsedInput: unknown = structuredClone(
         queryDef.input.parse(cloneToolArguments(input)),
       );
-      const activeSignal = operationSignal(signal);
+      const activeSignal = AbortSignal.any([
+        lifetime.signal,
+        queryEpoch.signal,
+        ...(signal ? [signal] : []),
+      ]);
       activeSignal.throwIfAborted();
-      return enqueue(async () => {
+      const snapshot = enqueue(() => {
         activeSignal.throwIfAborted();
+        assertOpen();
         const copy = structuredClone(
           editor.model.parse(structuredClone(model)),
         );
+        const context = Object.freeze({
+          signal: activeSignal,
+          sessionId,
+          revision,
+        });
+        return { copy, context };
+      });
+      const task = snapshot.then(async ({ copy, context }) => {
+        activeSignal.throwIfAborted();
         const result: unknown = await queryDef.execute(
           copy,
           parsedInput,
-          Object.freeze({
-            signal: activeSignal,
-            sessionId,
-            revision,
-          }),
+          context,
         );
         activeSignal.throwIfAborted();
         return cloneToolResult(result);
       });
+      return waitForQuery(task, activeSignal);
     },
     async apply(name, input, signal) {
       assertOpen();

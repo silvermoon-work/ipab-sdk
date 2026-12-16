@@ -100,9 +100,10 @@ export interface BundleCodec<
   ): Promise<SaveResult> | SaveResult;
 }
 
-/** Captured with the query's model inside the session's serial execution slot. */
+/** Captured with the isolated model before the query executes outside the write queue. */
 export interface OpenQueryContext {
-  readonly signal?: AbortSignal;
+  /** Aborted by caller cancellation, session abort or entry into closing. */
+  readonly signal: AbortSignal;
   /** Host-managed session identity; null for hosts that do not supply it. */
   readonly sessionId: string | null;
   /** Authoritative model revision, not a save counter or confirmed Bundle identity. */

@@ -35,7 +35,7 @@ handshake:
 | Subpath                        | Side    | Purpose                                                                                                                                                                                                                                                                                                                      |
 | ------------------------------ | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `@ipab/open-sdk/viewer`        | Node    | Read-only Viewer API: `ViewerCodec` (`{ type, load }` only), `ViewerQuery`, `ViewerViewDeclaration`, `ViewerDefinition`, `ViewerSessionOutcome`, `defineViewer`, `runViewer`, `supportedTypes`, `readOpenFile`. Never registers `save`, `operators`, `session_suspend`, or draft tools; `close` submits `inputCid` directly. |
-| `@ipab/open-sdk/viewer/view`   | Browser | Read-only Viewer runtime: `ViewerSessionMeta` (`{ status, bundle }` only, no `dirty`/`confirmedCid`/`pendingDraft`), `ViewerViewState`, `ViewerViewRuntime` (`{ current, hostContext, subscribe, subscribeHostContext, scheduleModelContext, query, close }` only, no `apply`/`save`), `ViewerViewMount`, `bootViewerView`.  |
+| `@ipab/open-sdk/viewer/view`   | Browser | Read-only Viewer runtime: `ViewerSessionMeta` (`{ status, bundle }` only), `ViewerViewState`, `ViewerViewRuntime` (`current`, `hostContext`, `subscribe`, `subscribeHostContext`, `scheduleModelContext`, `createEmbeddedSessionHostBridge`, `query`, `close`; no `apply`/`save`), `ViewerViewMount`, `bootViewerView`.      |
 | `@ipab/open-sdk/editor`        | Node    | Writable Editor API: `BundleCodec` (extends `ViewerCodec`), `EditorQuery`, `EditorOperator`, `EditorViewDeclaration`, `EditorDefinition`, `OpenSaveResult`, `OpenSessionOutcome`, `defineEditor`, `runEditor`, `supportedTypes`, `readOpenFile`, plus `createOpenSession` / `createHostStorage`.                             |
 | `@ipab/open-sdk/editor/view`   | Browser | Writable Editor runtime: `OpenSessionMeta`, `OpenSessionViewState`, `EditorViewRuntime` (extends `ViewerViewRuntime` with `apply` and `save`), `EditorViewMount`, `bootEditorView`, `subscribeOpenSessionUpdates`.                                                                                                           |
 | `@ipab/open-sdk` (`.`)         | Node    | Combined root entrypoint exporting both Viewer and Editor Node APIs.                                                                                                                                                                                                                                                         |
@@ -461,6 +461,39 @@ await bootEditorView({
   mount: mountView,
 });
 ```
+
+### Embedding a child session
+
+In a Viewer or Editor mount, use the runtime's bound factory. It shares the
+existing outer connection and context queue with `runtime.scheduleModelContext`.
+Do not connect again or pass `parentView` (even `undefined`). All three browser
+entrypoints export the types `OpenEmbeddedSessionHostBridgeOptions`,
+`EmbeddedSessionHostBridge`, `EmbeddedSessionTransport` and
+`EmbedSessionHandle`.
+
+For example, when Tower opens a tab, supply the returned attachment handle, a
+fresh iframe and the transport for that attachment:
+
+```ts
+const bridge =
+  handle.uiKind === "mcp-app"
+    ? runtime.createEmbeddedSessionHostBridge({ handle, iframe, transport })
+    : runtime.createEmbeddedSessionHostBridge({ handle });
+```
+
+Non-MCP handles yield a degraded bridge. The Viewer remains read-only for the
+parent document. Child tools use the child transport, not the parent runtime.
+Request read-only access when opening the child if required. Child chat is
+disabled unless explicitly authorized with `allowMessages: true`. See
+[Layer 1 embedding](../mcp-apps-sdk/README.md#embedding-a-child-session) for
+attachment permissions and host options.
+
+Before removing a tab, `await bridge.teardown("tab closed")`; remove the iframe
+and send `detach` in `finally`, even on timeout. `runtime.close()` calls the
+Open session tool, not view disposal. Upstream teardown stops Open updates while
+Layer 1 waits for child acknowledgements. The owner still calls the boot
+handle's `dispose()` to unmount; it synchronously releases any remaining bridges
+before unmounting, interrupting outstanding waits.
 
 ## Validation and compatibility
 

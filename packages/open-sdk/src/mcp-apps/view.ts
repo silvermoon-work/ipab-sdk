@@ -1,5 +1,9 @@
 import {
   connectMcpAppView,
+  createEmbeddedSessionHostBridge,
+  type CreateEmbeddedSessionHostBridgeOptions,
+  type EmbeddedSessionHostBridge,
+  type EmbedMcpAppSessionHandle,
   type McpAppDocumentLike,
   type McpAppHostContext,
   type McpAppInfo,
@@ -48,6 +52,9 @@ export {
   type ConnectEmbeddedViewOptions,
   type ConnectMcpAppViewOptions,
   type CreateEmbeddedViewHostOptions,
+  type EmbeddedSessionHostBridge,
+  type EmbeddedSessionTransport,
+  type EmbedSessionHandle,
   type EmbeddedViewChildDocumentLike,
   type EmbeddedViewChildErrorEventLike,
   type EmbeddedViewChildRejectionEventLike,
@@ -104,6 +111,22 @@ export interface ViewerViewContainer {
 
 export type EditorViewContainer = ViewerViewContainer;
 
+type McpOptions = Extract<
+  CreateEmbeddedSessionHostBridgeOptions,
+  { handle: EmbedMcpAppSessionHandle }
+>;
+type BoundMcpOptions = Omit<McpOptions, "parentView"> & {
+  readonly parentView?: never;
+};
+export type OpenEmbeddedSessionHostBridgeOptions =
+  BoundMcpOptions | Exclude<CreateEmbeddedSessionHostBridgeOptions, McpOptions>;
+
+function isMcpEmbed(
+  options: OpenEmbeddedSessionHostBridgeOptions,
+): options is BoundMcpOptions {
+  return options.handle.uiKind === "mcp-app";
+}
+
 /** Read-only Viewer runtime exposed to Browser Views (strictly excludes apply and save). */
 export interface ViewerViewRuntime<Model, State = ViewerViewState<Model>> {
   readonly current: State;
@@ -116,6 +139,9 @@ export interface ViewerViewRuntime<Model, State = ViewerViewState<Model>> {
     params: McpAppModelContextParams | null,
     options?: { readonly debounceMs?: number },
   ): Promise<void>;
+  createEmbeddedSessionHostBridge(
+    options: OpenEmbeddedSessionHostBridgeOptions,
+  ): EmbeddedSessionHostBridge;
   query(name: string, input?: Record<string, unknown>): Promise<CallToolResult>;
   close(): Promise<void>;
 }
@@ -672,8 +698,20 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
   options: BootEditorViewOptions<Model, Container>,
 ): Promise<{ dispose(): void }> {
   const hostContextListeners = new Set<(context: McpAppHostContext) => void>();
+  const listeners = new Set<(state: OpenSessionViewState<Model>) => void>();
+  let subscription: OpenSessionUpdateSubscription | undefined;
   let currentHostContext: McpAppHostContext = {};
+  let stopped = false;
   let disposed = false;
+
+  // Upstream teardown still needs the child frames for acknowledgements.
+  function stopUpdates() {
+    stopped = true;
+    subscription?.unsubscribe();
+    subscription = undefined;
+    listeners.clear();
+    hostContextListeners.clear();
+  }
 
   const client = await connectMcpAppView({
     appInfo: options.appInfo,
@@ -685,9 +723,10 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
     ...(options.requestTimeoutMs !== undefined
       ? { requestTimeoutMs: options.requestTimeoutMs }
       : {}),
+    onTeardown: stopUpdates,
     onHostContextChanged(context) {
       currentHostContext = { ...currentHostContext, ...context };
-      if (disposed) return;
+      if (stopped) return;
       for (const listener of [...hostContextListeners]) {
         try {
           listener(currentHostContext);
@@ -723,8 +762,8 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
     throw new Error("Invalid session_state payload returned by host");
   }
 
+  if (client.closed) throw new Error("Open view closed during initialization");
   let currentState: OpenSessionViewState<Model> = initialState;
-  const listeners = new Set<(state: OpenSessionViewState<Model>) => void>();
   let operationQueue: Promise<void> = Promise.resolve();
 
   function enqueue<T>(operation: () => Promise<T>): Promise<T> {
@@ -747,14 +786,14 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
   }
 
   function setState(next: OpenSessionViewState<Model>): void {
-    if (disposed) return;
+    if (stopped) return;
     if (
       TERMINAL_STATUSES.has(currentState.meta.status) &&
       !TERMINAL_STATUSES.has(next.meta.status)
     )
       return;
     currentState = next;
-    subscription.syncState({
+    subscription?.syncState({
       revision: next.meta.revision,
       targetBaseCid: next.meta.target?.baseCid ?? null,
       confirmedCid: next.meta.confirmedCid,
@@ -781,7 +820,7 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
     return next;
   }
 
-  const subscription = subscribeOpenSessionUpdates<OpenSessionViewState<Model>>(
+  subscription = subscribeOpenSessionUpdates<OpenSessionViewState<Model>>(
     client,
     {
       initialRevision: initialState.meta.revision,
@@ -801,7 +840,7 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
         setState(next);
       },
       onSessionEnded(event) {
-        if (disposed) return;
+        if (stopped) return;
         const nextStatus =
           event.status === "aborted" || event.status === "crashed"
             ? "aborted"
@@ -825,7 +864,7 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
       return currentHostContext;
     },
     subscribe(listener) {
-      if (disposed) {
+      if (stopped) {
         return () => {};
       }
       listeners.add(listener);
@@ -834,7 +873,7 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
       };
     },
     subscribeHostContext(listener) {
-      if (disposed) {
+      if (stopped) {
         return () => {};
       }
       hostContextListeners.add(listener);
@@ -843,10 +882,18 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
       };
     },
     scheduleModelContext(params, scheduleOptions) {
-      if (disposed || client.closed) {
+      if (stopped || client.closed) {
         return Promise.resolve();
       }
       return client.scheduleModelContext(params, scheduleOptions);
+    },
+    createEmbeddedSessionHostBridge(input) {
+      if (stopped || client.closed) throw new TypeError("Open view is closed");
+      if ("parentView" in input)
+        throw new TypeError("Open runtime supplies parentView");
+      return createEmbeddedSessionHostBridge(
+        isMcpEmbed(input) ? { ...input, parentView: client } : input,
+      );
     },
     async query(name, input = {}) {
       return client.callTool(name, cloneToolArguments(input));
@@ -923,31 +970,22 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
   };
 
   let unmount: void | (() => void);
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    stopUpdates();
+    client.close();
+    unmount?.();
+  }
+
   try {
     unmount = options.mount(options.container, runtime);
   } catch (error) {
-    disposed = true;
-    subscription.unsubscribe();
-    listeners.clear();
-    hostContextListeners.clear();
-    client.close();
+    dispose();
     throw error;
   }
 
-  return {
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      subscription.unsubscribe();
-      listeners.clear();
-      hostContextListeners.clear();
-      try {
-        unmount?.();
-      } finally {
-        client.close();
-      }
-    },
-  };
+  return { dispose };
 }
 
 function toViewerSessionMeta(rawMeta: unknown): ViewerSessionMeta {
@@ -993,7 +1031,7 @@ function toViewerViewState<Model>(
 /**
  * Browser entrypoint for read-only Viewer Views: reuses `bootEditorView` handshake and
  * incremental subscription while exposing a strictly narrowed `ViewerViewRuntime`
- * (read-only state, host context, focus model context, query, and close; never apply or save).
+ * (including a bound child bridge factory, never the client, apply or save).
  */
 export async function bootViewerView<Model, Container = ViewerViewContainer>(
   options: BootViewerViewOptions<Model, Container>,
@@ -1033,6 +1071,9 @@ export async function bootViewerView<Model, Container = ViewerViewContainer>(
         },
         scheduleModelContext(params, scheduleOptions) {
           return editorRuntime.scheduleModelContext(params, scheduleOptions);
+        },
+        createEmbeddedSessionHostBridge(input) {
+          return editorRuntime.createEmbeddedSessionHostBridge(input);
         },
         query(name, input) {
           return editorRuntime.query(name, input);

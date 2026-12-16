@@ -1,7 +1,13 @@
 // @vitest-environment jsdom
+import type {
+  EmbeddedSessionIframeLike,
+  EmbeddedSessionTransport,
+  McpAppMessageEventLike,
+} from "@ipab/mcp-apps-sdk/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   bootEditorView,
+  bootViewerView,
   MCP_APPS_PROTOCOL_VERSION,
   McpAppRpcError,
   OpenViewSyncError,
@@ -9,11 +15,14 @@ import {
   connectMcpAppView,
   subscribeOpenSessionUpdates,
   type ConnectMcpAppViewOptions,
+  type EmbeddedSessionHostBridge,
   type EditorViewMount,
   type EditorViewRuntime,
   type McpAppToolCallResult,
   type McpAppViewClient,
+  type OpenEmbeddedSessionHostBridgeOptions,
   type OpenSessionViewState,
+  type ViewerViewRuntime,
 } from "../src/mcp-apps/view.js";
 import { imageResult } from "./tool-fixtures.js";
 
@@ -80,6 +89,205 @@ function setupHostHarness() {
 }
 
 const activeClients = new Set<McpAppViewClient>();
+
+type Wire = Record<string, unknown>;
+type OpenRuntime = ViewerViewRuntime<unknown> | EditorViewRuntime<unknown>;
+function detachedFactory({
+  createEmbeddedSessionHostBridge,
+}: {
+  createEmbeddedSessionHostBridge(
+    this: void,
+    options: OpenEmbeddedSessionHostBridgeOptions,
+  ): EmbeddedSessionHostBridge;
+}) {
+  return createEmbeddedSessionHostBridge;
+}
+const text = (value: string) => ({
+  content: [{ type: "text" as const, text: value }],
+});
+const updateContext = "ui/update-model-context";
+const teardownMethod = "ui/resource-teardown";
+const noUi = {
+  uiKind: "none",
+  embedId: "none",
+  childSessionId: "headless",
+  status: "active",
+  attachMode: "attach",
+  readOnly: true,
+} as const;
+
+function messagePort() {
+  const listeners = new Set<(event: McpAppMessageEventLike) => void>();
+  return {
+    addEventListener(
+      _type: "message",
+      listener: (event: McpAppMessageEventLike) => void,
+    ) {
+      listeners.add(listener);
+    },
+    removeEventListener(
+      _type: "message",
+      listener: (event: McpAppMessageEventLike) => void,
+    ) {
+      listeners.delete(listener);
+    },
+    dispatch(source: unknown, data: unknown) {
+      for (const listener of [...listeners]) listener({ source, data });
+    },
+    count: () => listeners.size,
+  };
+}
+
+function openHost() {
+  const port = messagePort();
+  const sent: Wire[] = [];
+  const parent = {
+    postMessage(raw: unknown) {
+      const request = raw as Wire;
+      sent.push(request);
+      if (request["method"] === "ui/initialize") {
+        queueMicrotask(() => {
+          reply(request, { hostContext: {}, hostCapabilities: {} });
+        });
+      } else if (request["method"] === "tools/call") {
+        const { name } = request["params"] as { name: string };
+        const structuredContent =
+          name === "session_state"
+            ? {
+                model: { title: "sample" },
+                meta: {
+                  status: "open",
+                  bundle: { cid: "doc", typeCid: "type" },
+                  dirty: true,
+                  confirmedCid: "doc",
+                  revision: 1,
+                  pendingDraft: null,
+                },
+              }
+            : { status: "closed" };
+        queueMicrotask(() => {
+          reply(request, { content: [], structuredContent });
+        });
+      }
+    },
+  };
+  function send(data: Wire) {
+    port.dispatch(parent, { jsonrpc: "2.0", ...data });
+  }
+  function reply(req: Wire, result: unknown = {}) {
+    send({ id: req["id"], result });
+  }
+  return {
+    window: { ...port, parent },
+    sent,
+    send,
+    reply,
+    requests: (method: string) => sent.filter((m) => m["method"] === method),
+  };
+}
+
+function embeddedFrame(embedId = "child-A") {
+  const window = messagePort();
+  const childPort = messagePort();
+  const sent: Wire[] = [];
+  const child = {
+    postMessage(data: unknown) {
+      sent.push(data as Wire);
+      queueMicrotask(() => {
+        childPort.dispatch(parent, data);
+      });
+    },
+  };
+  const parent = {
+    postMessage(data: unknown) {
+      window.dispatch(child, data);
+    },
+  };
+  const iframe: EmbeddedSessionIframeLike = {
+    src: "",
+    contentWindow: child,
+    style: { width: "", height: "", border: "", display: "" },
+    setAttribute: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  };
+  const rpc = vi.fn<EmbeddedSessionTransport["rpc"]>(({ embedId, payload }) =>
+    Promise.resolve({
+      embedId,
+      payload: {
+        jsonrpc: "2.0",
+        id: payload.id ?? null,
+        result: { content: [], structuredContent: { source: embedId } },
+      },
+    }),
+  );
+  const events = vi.fn<EmbeddedSessionTransport["events"]>(
+    (_request, opts) =>
+      new Promise((_resolve, reject) => {
+        opts?.signal?.addEventListener("abort", () => {
+          reject(new Error("stopped"));
+        });
+      }),
+  );
+  const handle = {
+    ...noUi,
+    uiKind: "mcp-app" as const,
+    embedId,
+    childSessionId: "editor",
+    readOnly: false,
+    frameUrl: "https://example.invalid/frame",
+    embedShellUrl: "https://example.invalid/embed",
+    webUrl: "https://example.invalid/view",
+    viewUri: "ui://sample/main",
+    prefersBorder: false,
+  };
+  const options = {
+    handle,
+    iframe,
+    window,
+    transport: { rpc, events },
+    teardownTimeoutMs: 40,
+    allowMessages: false,
+  };
+  const requests = () => sent.filter((m) => m["method"] === teardownMethod);
+  function ready() {
+    parent.postMessage({ jsonrpc: "2.0", id: "init", method: "ui/initialize" });
+  }
+  function ack() {
+    parent.postMessage({
+      jsonrpc: "2.0",
+      id: requests()[0]?.["id"],
+      result: {},
+    });
+  }
+  function expectReleased() {
+    expect(window.count()).toBe(0);
+    expect(events.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(requests()).toHaveLength(1);
+  }
+  return {
+    options,
+    sent,
+    requests,
+    ready,
+    ack,
+    expectReleased,
+    childWindow: { ...childPort, parent },
+  };
+}
+
+function expectCannotMount(runtime: OpenRuntime) {
+  const frame = embeddedFrame();
+  expect(() => runtime.createEmbeddedSessionHostBridge(frame.options)).toThrow(
+    TypeError,
+  );
+  expect(() =>
+    runtime.createEmbeddedSessionHostBridge({ handle: noUi }),
+  ).toThrow(TypeError);
+  expect(frame.options.iframe.src).toBe("");
+  expect(frame.options.window.count()).toBe(0);
+  expect(frame.options.transport.events).not.toHaveBeenCalled();
+}
 
 async function nativeRuntimeHarness() {
   const host = setupHostHarness();
@@ -380,6 +588,359 @@ afterEach(() => {
   activeClients.clear();
   vi.restoreAllMocks();
 });
+
+for (const [name, boot] of [
+  ["Viewer", bootViewerView],
+  ["Editor", bootEditorView],
+] as const) {
+  describe(
+    `${name} runtime embedded session ownership`,
+    { tags: ["unit"] },
+    () => {
+      const handles = new Set<{ dispose(): void }>();
+      beforeEach(() => {
+        vi.useFakeTimers();
+      });
+      afterEach(() => {
+        for (const handle of handles) handle.dispose();
+        handles.clear();
+        vi.useRealTimers();
+      });
+
+      async function start(
+        mount?: (runtime: OpenRuntime) => void | (() => void),
+        host = openHost(),
+      ) {
+        let runtime!: OpenRuntime;
+        const handle = await boot({
+          appInfo: { name, version: "1" },
+          container: { textContent: null },
+          window: host.window,
+          fallbackPollIntervalMs: 10,
+          debounceMs: 5,
+          mount(_container, value: OpenRuntime) {
+            runtime = value;
+            return mount?.(runtime);
+          },
+        });
+        handles.add(handle);
+        expect(Object.keys(handle)).toEqual(["dispose"]);
+        expect("viewClient" in runtime).toBe(false);
+        expect("destroy" in runtime).toBe(false);
+        return { runtime, host, handle };
+      }
+
+      it("binds a real child selection to the pending outer context and keeps child tools off the parent", async () => {
+        const { runtime, host } = await start();
+        const create = detachedFactory(runtime);
+        expect(create).toBeTypeOf("function");
+        const f = embeddedFrame();
+        const bridge = create(f.options);
+        const selection = await connectMcpAppView({
+          appInfo: { name: "Selection", version: "1" },
+          window: f.childWindow,
+        });
+        activeClients.add(selection);
+        expect(bridge.state.phase).toBe("ready");
+        expect(bridge.hostContext.ipab.readOnly).toBe(false);
+        expect(f.options.iframe.src).toBe(f.options.handle.frameUrl);
+        const pending = runtime.scheduleModelContext(text("H"), {
+          debounceMs: 200,
+        });
+        const child = selection.updateModelContext(text("Selection A"));
+        const done = vi.fn();
+        const settled = Promise.allSettled([pending, child]).then((results) => {
+          done();
+          return results;
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        const updates = host.requests(updateContext);
+        expect(updates).toHaveLength(1);
+        expect(updates[0]?.["params"]).toEqual({
+          content: [...text("H").content, ...text("Selection A").content],
+        });
+        expect(f.options.transport.rpc).not.toHaveBeenCalled();
+        expect(done).not.toHaveBeenCalled();
+        expect(f.sent).toHaveLength(1);
+        host.reply(updates[0]!);
+        expect((await settled).map((r) => r.status)).toEqual([
+          "fulfilled",
+          "fulfilled",
+        ]);
+        f.options.allowMessages = true;
+        f.options.handle.embedId = "other";
+        await expect(
+          selection.sendMessage("not authorized"),
+        ).rejects.toMatchObject({ code: -32000 });
+        expect(host.requests("ui/message")).toEqual([]);
+        await expect(
+          selection.callTool("apply", { id: 1 }),
+        ).resolves.toMatchObject({ structuredContent: { source: "child-A" } });
+        expect(f.options.transport.rpc).toHaveBeenCalledTimes(1);
+        expect(f.options.transport.rpc.mock.calls[0]?.[0]).toMatchObject({
+          embedId: "child-A",
+          payload: {
+            method: "tools/call",
+            params: { name: "apply", arguments: { id: 1 } },
+          },
+        });
+        expect(host.requests("tools/call").map((r) => r["params"])).toEqual([
+          { name: "session_state", arguments: {} },
+        ]);
+        expect(host.requests("ui/initialize")).toHaveLength(1);
+        expect(host.requests(updateContext)).toHaveLength(1);
+      });
+
+      it("relays a real outer rejection to both pending contributors, without retrying on the child transport", async () => {
+        const { runtime, host } = await start();
+        const f = embeddedFrame();
+        runtime.createEmbeddedSessionHostBridge({
+          ...f.options,
+          allowMessages: true,
+        });
+        const selection = await connectMcpAppView({
+          appInfo: { name: "Selection", version: "1" },
+          window: f.childWindow,
+        });
+        activeClients.add(selection);
+        const chat = selection.sendMessage("approved");
+        await vi.advanceTimersByTimeAsync(0);
+        expect(host.requests("ui/message")).toHaveLength(1);
+        host.reply(host.requests("ui/message")[0]!);
+        await chat;
+        const results = Promise.allSettled([
+          runtime.scheduleModelContext(text("H")),
+          selection.updateModelContext(text("Selection A")),
+        ]);
+        await vi.advanceTimersByTimeAsync(0);
+        const request = host.requests(updateContext);
+        expect(request).toHaveLength(1);
+        const error = {
+          code: -32601,
+          message: "unsupported",
+          data: { route: "outer" },
+        };
+        host.send({ id: request[0]?.["id"], error });
+        expect(await results).toMatchObject([
+          { status: "rejected", reason: error },
+          { status: "rejected", reason: error },
+        ]);
+        expect(f.options.transport.rpc).not.toHaveBeenCalled();
+      });
+
+      it("accepts handle-only degraded branches but rejects parentView injection before mounting or polling", async () => {
+        const { runtime, host } = await start();
+        const create = detachedFactory(runtime);
+        expect(create).toBeTypeOf("function");
+        const web = {
+          ...noUi,
+          uiKind: "web-app" as const,
+          webUrl: "https://example.invalid/web",
+        };
+        expect(create({ handle: noUi }).state).toMatchObject({
+          phase: "degraded",
+          reason: { kind: "no-ui" },
+        });
+        expect(create({ handle: web }).state).toMatchObject({
+          phase: "degraded",
+          reason: { kind: "web-app-only" },
+        });
+        const other = openHost();
+        const parentView = await connectMcpAppView({
+          window: other.window,
+          appInfo: { name: "other", version: "1" },
+        });
+        activeClients.add(parentView);
+        const f = embeddedFrame();
+        for (const opts of [f.options, { handle: web }, { handle: noUi }]) {
+          for (const injected of [parentView, undefined]) {
+            expect(() => {
+              Reflect.apply(create, undefined, [
+                { ...opts, parentView: injected },
+              ]);
+            }).toThrow(TypeError);
+          }
+        }
+        expect(f.options.iframe.src).toBe("");
+        expect(f.options.window.count()).toBe(0);
+        expect(f.options.transport.events).not.toHaveBeenCalled();
+        expect(host.requests("ui/initialize")).toHaveLength(1);
+        expect(parentView.closed).toBe(false);
+      });
+
+      it("removes one child gracefully; runtime.close remains a tool call, not view disposal", async () => {
+        const { runtime, host, handle } = await start();
+        const a = embeddedFrame(),
+          b = embeddedFrame("child-B");
+        const bridge = runtime.createEmbeddedSessionHostBridge(a.options);
+        runtime.createEmbeddedSessionHostBridge(b.options);
+        a.ready();
+        b.ready();
+        const detach = vi.fn();
+        const wait = bridge.teardown("tab closed").finally(detach);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(detach).not.toHaveBeenCalled();
+        expect(a.requests()[0]?.["params"]).toEqual({ reason: "tab closed" });
+        a.ack();
+        await wait;
+        expect(detach).toHaveBeenCalledTimes(1);
+        a.expectReleased();
+        expect(b.requests()).toEqual([]);
+        await runtime.close();
+        expect(host.requests("tools/call").at(-1)?.["params"]).toEqual({
+          name: "close",
+          arguments: {},
+        });
+        expect(b.requests()).toEqual([]);
+        expect(
+          runtime.createEmbeddedSessionHostBridge({ handle: noUi }).state.phase,
+        ).toBe("degraded");
+        handle.dispose();
+        b.expectReleased();
+        expectCannotMount(runtime);
+      });
+
+      it("stops Open listeners and fallback polling immediately on upstream teardown even without children", async () => {
+        const unmount = vi.fn();
+        const { host, handle, runtime } = await start(() => unmount);
+        expect(vi.getTimerCount()).toBeGreaterThan(0);
+        host.send({ id: "end", method: teardownMethod });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(host.sent.at(-1)).toEqual({
+          jsonrpc: "2.0",
+          id: "end",
+          result: {},
+        });
+        expect(host.window.count()).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+        expect(unmount).not.toHaveBeenCalled();
+        expectCannotMount(runtime);
+        handle.dispose();
+        handle.dispose();
+        expect(unmount).toHaveBeenCalledTimes(1);
+      });
+
+      it.each(["ack", "timeout", "interrupt"])(
+        "holds the child frame through upstream teardown until %s",
+        async (end) => {
+          const unmount = vi.fn();
+          const { host, handle, runtime } = await start(() => unmount);
+          const a = embeddedFrame(),
+            b = embeddedFrame("child-B");
+          runtime.createEmbeddedSessionHostBridge(a.options);
+          runtime.createEmbeddedSessionHostBridge(b.options);
+          a.ready();
+          b.ready();
+          const onState = vi.fn();
+          runtime.subscribe(onState);
+          host.send({
+            method: OPEN_SESSION_UPDATED_NOTIFICATION,
+            params: {
+              sessionId: "s",
+              status: "active",
+              eventSeq: 1,
+              revision: 2,
+              targetBaseCid: "doc",
+            },
+          });
+          host.send({
+            id: "end",
+            method: teardownMethod,
+            params: { reason: "exit" },
+          });
+          expectCannotMount(runtime);
+          for (const f of [a, b]) {
+            expect(f.requests()).toHaveLength(1);
+            expect(
+              f.options.transport.events.mock.calls[0]?.[1]?.signal?.aborted,
+            ).toBe(true);
+            expect(f.options.window.count()).toBe(1);
+          }
+          a.ack();
+          host.send({
+            method: OPEN_SESSION_UPDATED_NOTIFICATION,
+            params: {
+              sessionId: "s",
+              status: "closed",
+              eventSeq: 2,
+              revision: 3,
+              targetBaseCid: "doc",
+            },
+          });
+          const replies = () => host.sent.filter((m) => m["id"] === "end");
+          await vi.advanceTimersByTimeAsync(39);
+          expect(replies()).toEqual([]);
+          expect(host.requests("tools/call")).toHaveLength(1);
+          expect(onState).not.toHaveBeenCalled();
+          expect(unmount).not.toHaveBeenCalled();
+          expect(vi.getTimerCount()).toBe(1);
+          if (end === "ack") b.ack();
+          if (end === "interrupt") {
+            handle.dispose();
+            b.expectReleased();
+            expect(unmount).toHaveBeenCalledTimes(1);
+          }
+          await vi.advanceTimersByTimeAsync(end === "timeout" ? 1 : 0);
+          if (end !== "interrupt") {
+            expect(replies()).toEqual([
+              { jsonrpc: "2.0", id: "end", result: {} },
+            ]);
+            expect(unmount).not.toHaveBeenCalled();
+          }
+          a.expectReleased();
+          b.expectReleased();
+          expect(host.window.count()).toBe(0);
+          expectCannotMount(runtime);
+          handle.dispose();
+          handle.dispose();
+          expect(unmount).toHaveBeenCalledTimes(1);
+          expect(vi.getTimerCount()).toBe(0);
+        },
+      );
+
+      it("releases bridges before unmount even if unmount throws, and rejects stale factory calls", async () => {
+        const f = embeddedFrame();
+        const unmount = vi.fn(() => {
+          f.expectReleased();
+          expectCannotMount(runtime);
+          throw new Error("unmount failed");
+        });
+        const { runtime, handle, host } = await start((value) => {
+          value.createEmbeddedSessionHostBridge(f.options);
+          f.ready();
+          return unmount;
+        });
+        expect(() => {
+          handle.dispose();
+        }).toThrow("unmount failed");
+        handle.dispose();
+        expect(unmount).toHaveBeenCalledTimes(1);
+        expect(host.window.count()).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+        expectCannotMount(runtime);
+      });
+
+      it("preserves a mount error after creating a child and closes both layers", async () => {
+        const host = openHost();
+        const f = embeddedFrame();
+        let stale!: OpenRuntime;
+        const error = new Error("mount after child");
+        await expect(
+          start((runtime) => {
+            stale = runtime;
+            runtime.createEmbeddedSessionHostBridge(f.options);
+            f.ready();
+            throw error;
+          }, host),
+        ).rejects.toBe(error);
+        f.expectReleased();
+        expect(host.window.count()).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+        expectCannotMount(stale);
+      });
+    },
+  );
+}
 
 describe(
   "@ipab/open-sdk/mcp-apps/view re-export from @ipab/mcp-apps-sdk/view",

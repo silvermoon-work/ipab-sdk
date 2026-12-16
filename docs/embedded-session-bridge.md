@@ -1,10 +1,11 @@
 # Embedded Session：每个 View 只对上游代表自己和自己的子树
 
-定稿（破坏性变更，待 RED，尚未实现）。范围为 `packages/mcp-apps-sdk/src/` 的
+第 1–3 节为 Layer 1 契约（破坏性变更），范围为 `packages/mcp-apps-sdk/src/` 的
 `view.ts`、`embedded-session-host.ts`、`embedded-session-types.ts`，以
 [MCP Apps 稳定版 2026-01-26](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx)
-为准。不改变 `ipab.embed/v1`、HTTP iframe 沙箱、废弃的 `srcdoc` 链路或 Open
-SDK。新增桥类型随现有桥从根和 `/view` 导出；浏览器代码不引入 Node 运行时。
+为准。不改变 `ipab.embed/v1`、HTTP iframe 沙箱或废弃的 `srcdoc`
+链路。新增桥类型随现有桥从根和 `/view`
+导出；浏览器代码不引入 Node 运行时。第 4 节补充 Open SDK 接入设计（待 RED）。
 
 统一入口
 `createEmbeddedSessionHostBridge(options)`：一个实例只绑定一个 handle 和一代 iframe。选项创建时固定，回调闭包代表该嵌入，不从子参数取身份。只接收当前
@@ -142,3 +143,87 @@ View 和对应桥，不是关闭 Tower、兄弟页签或杀掉编辑器/Daemon �
 
 **RED 与迁移范围**：扩展
 `packages/mcp-apps-sdk/test/{view,embedded-session-host}.test.ts`，使用假时钟、真实客户端和模拟窗口/transport，不依赖在线 Daemon。所有 MCP 桥夹具补 parentView；改写 TC-E23 的旧缓存断言：原七次 rpc 中只剩五次工具/资源请求，带 id 上下文只等外层回应，无 id 不写任何一端。保留其余回归场景。实现阶段同步包 README、类型和入口导出；本仓无其他实际业务调用点，Tower 等外部宿主需自行迁移。不改 Daemon、依赖或线协议版本；根检查依赖阻塞按 CONTRIBUTING 如实记录。
+
+## 4. Open SDK：在 runtime 上绑定当前连接（待 RED）
+
+**只增加 `runtime.createEmbeddedSessionHostBridge(options)`。** `bootEditorView`
+已建立唯一连接，`bootViewerView` 复用它并显式挑选只读成员。直接暴露 `viewClient`
+会同时交出任意 `callTool`、`sendMessage`、连接级 `close`
+等权限；返回裁剪或复制的 client 又通不过 Layer
+1 的实例校验。绑定工厂用闭包持有原实例，Viewer 显式委托同一方法，Editor 继承它。不开第二条连接，不增加 client
+getter、独立工厂、boot 注入参数或兼容入口。
+
+### 公共 TypeScript 契约
+
+以下为现有接口的增量。类型取自
+`@ipab/mcp-apps-sdk/view`，只对 MCP 分支去掉必填连接，保留非 MCP 分支的限制。不能对整个联合直接
+`Omit`，否则丢失 iframe、transport 等分支字段。
+
+```ts
+type McpOptions = Extract<
+  CreateEmbeddedSessionHostBridgeOptions,
+  { handle: EmbedMcpAppSessionHandle }
+>;
+export type OpenEmbeddedSessionHostBridgeOptions =
+  | (Omit<McpOptions, "parentView"> & { readonly parentView?: never })
+  | Exclude<CreateEmbeddedSessionHostBridgeOptions, McpOptions>;
+
+export interface ViewerViewRuntime<Model, State = ViewerViewState<Model>> {
+  createEmbeddedSessionHostBridge(
+    options: OpenEmbeddedSessionHostBridgeOptions,
+  ): EmbeddedSessionHostBridge;
+}
+```
+
+- `/mcp-apps/view`、`/viewer/view`、`/editor/view` 三个浏览器入口统一导出
+  `OpenEmbeddedSessionHostBridgeOptions` 及 Layer 1 的
+  `EmbeddedSessionHostBridge`、`EmbeddedSessionTransport`、`EmbedSessionHandle`
+  类型。保持 boot 返回值 `{ dispose(): void }`；Node 入口不变。实现时同步 Open
+  README 的 runtime 成员表与 Tower 用法。
+- Tower 在 mount 拿到 runtime，收窄 `handle.uiKind` 后，MCP 调
+  `runtime.createEmbeddedSessionHostBridge({ handle, iframe, transport })`，其他分支只传
+  `{ handle }`。`transport`、DOM、授权回调及可选桥环境由调用方提供，原样遵循 Layer
+  1；不要把 boot 的 `McpAppWindowLike` 强转成桥窗口。绑定方法可解构调用，不依赖
+  `this`。
+- 任何传入 `parentView` 的尝试（含绕过类型检查）同步抛
+  `TypeError`，不挂载、不轮询。MCP 分支内部注入当前原 client，非 MCP 不注入。创建后调用方修改 options、handle 不得改变绑定。复用 Layer
+  1 的按 `embedId` 重挂、授权、路由、错误和上下文队列，不重新实现协议。
+- **Viewer 只读指当前 Open 文档。**
+  runtime 只多这一个方法，不暴露原 client、Editor runtime、`apply`、`save`
+  或写状态；`current` 与订阅的 meta 仍只有
+  `status/bundle`。子桥不把子工具映射到父
+  `runtime.query/apply`。子 attachment 权限由其自身授权和 Daemon 强制，不能把
+  `controlParams.readOnly` 当作授权手段；如需只读子应用，在 `open`
+  时申请只读。父 Viewer 不因此自动取得写权，也不擅改子 attachment。聊天仍须逐桥
+  `allowMessages: true`，与编辑父文档无关。
+
+### 生命周期与归属
+
+1. `runtime.close()` 仍是 Open 会话的 `close`
+   工具，不是销毁视图。正常移除某个嵌入，调用方先
+   `await bridge.teardown(reason)`，finally 移除 iframe、按原通道
+   `detach`，不关父连接或兄弟桥。若整页主动优雅退出，先完成各自卸载再调用 boot
+   handle 的 `dispose()`；不新增 `destroy()`。
+2. 同步 `dispose()`
+   或 mount 抛错走强制路径：先禁止新建桥、取消 Open 订阅/定时器和监听，再
+   `client.close()`
+   同步释放绑定桥，最后调用已取得的 unmount（最多一次）。即使 unmount 抛错也不得残留桥。被捕获的 runtime 在 dispose、mount 失败或
+   `client.closed` 后创建任何桥都同步抛 `TypeError`，无副作用。
+3. 外层 `ui/resource-teardown` 由 Layer
+   1 冻结连接、并行等待子桥应答或超时、回包并关闭。其 `onTeardown`
+   **在等待开始时**同步触发：Open 此时只停订阅、清监听并拒绝新桥，不调用
+   `client.close()`、`bridge.dispose()` 或会移除 iframe 的 unmount。保留 boot
+   handle 的独立、幂等 dispose 供挂载方最终清理 DOM；若等待中主动 dispose 即强制打断。Open 不另建桥注册表、监听第二次 teardown 或代发 detach。
+
+### RED 验收
+
+- `packages/open-sdk/test/viewer-view.test.ts`：精确更新 `keyof`
+  和实际键集合，只增加该方法；保留 Viewer
+  meta、无写 API 及浏览器入口隔离断言。三个入口的类型一致，缺 MCP
+  iframe/transport、任一分支传 parentView、非 MCP 开聊天均编译失败。
+- `packages/open-sdk/test/mcp-apps-view.test.ts`
+  与 Viewer 用例使用真实 boot、模拟父窗口、iframe 和 transport。两个 runtime 均验证仅一次外层
+  `ui/initialize`；父 `scheduleModelContext(H)` 待发时子更新 A，外层收到一次
+  `[H,A]`，子等外层真实响应，transport 不收上下文；子工具只发本 attachment，默认聊天拒绝。非 MCP 仅 handle 可降级；强传另一活 client 也在挂载前拒绝。
+- 验证单桥优雅移除不关父；整页 dispose、mount 中建桥后抛错均同步释放并拒绝再建；上游 teardown 在子 ack/超时前不回包、不提前卸载，Open 订阅停止、无遗留轮询，最终 dispose 只 unmount 一次。无需在线 Daemon、真实 Tower 或重复 Layer
+  1 全部协议用例。

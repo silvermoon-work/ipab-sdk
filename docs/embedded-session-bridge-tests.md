@@ -35,3 +35,32 @@ RED 基线（实现前）：两文件均实际执行，65 项中 39 失败、26 
 5. **工具定向**：两个页签使用同名工具，仅向 A 投递 partial、完整 input、原生 result，B 不收到；另一次执行先取消，再投结果应无效。外层工具通知、普通子工具调用和状态变化不得触发自动广播。
 6. **正常关闭**：同一页签连续关闭，确认只发一次 teardown；等待期间保留原 iframe，停止业务、轮询和尺寸监听。分别返回正确确认、错来源、错 id、错误及沉默。只有正确确认算成功；错误或超时报告未确认，均在 finally 移除 iframe 并按原策略 detach 一次，不额外 dispose，不推断已保存。
 7. **紧急关闭**：模拟页面销毁、权限撤销、崩溃及初始化降级。检查同步清理、无重复 teardown、无监听或定时器残留，迟到事件无效。上游卸载应并行等待子桥至确认或超时；单页签关闭不影响兄弟。结束后清理测试环境自建资源。
+
+## Open SDK runtime 增量验收
+
+在仓库根、已构建 Layer 0 和 MCP Apps SDK 时执行：
+
+```sh
+mkdir -p .test-work
+export TMPDIR="$PWD/.test-work"
+cd packages/open-sdk
+node_modules/.bin/vitest run --root . --config ../../vitest.config.ts \
+  --tags-filter '(unit or mock) and !release-e2e' \
+  test/mcp-apps-view.test.ts test/viewer-view.test.ts --reporter=dot
+```
+
+自动化在真实 `bootViewerView`、`bootEditorView` 和子 `connectMcpAppView`
+间使用可控内存窗口与 transport。类型边界另用仓内
+`tsc --noEmit -p packages/open-sdk/tsconfig.json`
+从根验证；Vitest 通过不代表类型通过。
+
+以下 Tower 端到端场景在 Viewer 与 Editor 各跑一遍，当前未执行，沿用前述实机隔离及记录约束：
+
+1. **绑定与权限**：在 mount 中解构工厂，按 `uiKind`
+   创建桥。仅一次外层握手，boot 句柄仅有 dispose；两个 runtime 均无
+   `viewClient`。Viewer 的当前与订阅 meta 仅含 status、bundle，不能取得 apply/save。分别挂只读和可写子 attachment，确认授权由打开子应用时的权限决定，切换展示用 readOnly 不改变授权。非 MCP 仅传 handle 即降级。强传另一活连接须在设置 iframe 地址或请求 events 之前同步失败。
+2. **真实 Selection**：Tower 防抖提交 H，计时到期前在子编辑器选择 A。外层只见一次
+   `[H,A]`，延迟确认时两方均未成功；外层拒绝时两方均收到错误，不写子缓存。验证子工具仅投原 attachment，复用配置对象不改变目标和授权；聊天默认拒绝，逐桥显式启用后才可发。
+3. **页签与页面**：卸载一桥，确认 ack 后由宿主移除 iframe、detach，兄弟及父继续工作。单独调用 runtime.close 观察 Open
+   close 工具，不得等价于销毁页面。主动 dispose、mount 建桥后抛错、unmount 抛错均检查同步释放和旧工厂拒绝再建，unmount 最多一次。
+4. **上游退出**：同时打开两个子页签，保持订阅轮询。上游 teardown 开始即禁止新桥、停止 Open 订阅和轮询，原 iframe 保持可回复；让一子先确认，另一子分别确认或超时。上游不得提前收到回复；最终由 boot 句柄 dispose 才卸载 DOM。另试等待中主动 dispose，确认立即释放、无重复请求、迟到事件不复活。

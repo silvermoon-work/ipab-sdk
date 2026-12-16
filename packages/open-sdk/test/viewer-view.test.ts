@@ -1,4 +1,14 @@
 // @vitest-environment jsdom
+import type {
+  EmbeddedSessionHostBridge,
+  EmbeddedSessionIframeLike,
+  EmbeddedSessionTransport,
+  EmbedHeadlessSessionHandle,
+  EmbedMcpAppSessionHandle,
+  EmbedSessionHandle,
+  EmbedWebAppSessionHandle,
+  McpAppViewClient,
+} from "@ipab/mcp-apps-sdk/view";
 import {
   afterEach,
   beforeEach,
@@ -104,6 +114,81 @@ describe(
 
       expect(typeof mcpAppsViewEntry.bootViewerView).toBe("function");
       expect(typeof mcpAppsViewEntry.bootEditorView).toBe("function");
+      for (const entry of [
+        viewerViewEntry,
+        editorViewEntry,
+        mcpAppsViewEntry,
+      ]) {
+        expect("createEmbeddedSessionHostBridge" in entry).toBe(false);
+      }
+    });
+
+    it("exports the same bound, branch-specific bridge types from all browser entrypoints", () => {
+      type Options = viewerViewEntry.OpenEmbeddedSessionHostBridgeOptions;
+      type Factory =
+        ViewerViewRuntime<unknown>["createEmbeddedSessionHostBridge"];
+      expectTypeOf<Factory>().toEqualTypeOf<
+        EditorViewRuntime<unknown>["createEmbeddedSessionHostBridge"]
+      >();
+      expectTypeOf<Parameters<Factory>>().toEqualTypeOf<[Options]>();
+      expectTypeOf<
+        ReturnType<Factory>
+      >().toEqualTypeOf<EmbeddedSessionHostBridge>();
+      type PublicTypes = [
+        Options,
+        EmbeddedSessionHostBridge,
+        EmbeddedSessionTransport,
+        EmbedSessionHandle,
+      ];
+      expectTypeOf<
+        [
+          viewerViewEntry.OpenEmbeddedSessionHostBridgeOptions,
+          viewerViewEntry.EmbeddedSessionHostBridge,
+          viewerViewEntry.EmbeddedSessionTransport,
+          viewerViewEntry.EmbedSessionHandle,
+        ]
+      >().toEqualTypeOf<PublicTypes>();
+      expectTypeOf<
+        [
+          editorViewEntry.OpenEmbeddedSessionHostBridgeOptions,
+          editorViewEntry.EmbeddedSessionHostBridge,
+          editorViewEntry.EmbeddedSessionTransport,
+          editorViewEntry.EmbedSessionHandle,
+        ]
+      >().toEqualTypeOf<PublicTypes>();
+      expectTypeOf<
+        [
+          mcpAppsViewEntry.OpenEmbeddedSessionHostBridgeOptions,
+          mcpAppsViewEntry.EmbeddedSessionHostBridge,
+          mcpAppsViewEntry.EmbeddedSessionTransport,
+          mcpAppsViewEntry.EmbedSessionHandle,
+        ]
+      >().toEqualTypeOf<PublicTypes>();
+
+      type Mcp = {
+        handle: EmbedMcpAppSessionHandle;
+        iframe: EmbeddedSessionIframeLike;
+        transport: EmbeddedSessionTransport;
+      };
+      type Web = { handle: EmbedWebAppSessionHandle };
+      type None = { handle: EmbedHeadlessSessionHandle };
+      type Inject = { parentView: McpAppViewClient };
+      expectTypeOf<Mcp>().toExtend<Options>();
+      expectTypeOf<Web>().toExtend<Options>();
+      expectTypeOf<None>().toExtend<Options>();
+      expectTypeOf<Omit<Mcp, "iframe">>().not.toExtend<Options>();
+      expectTypeOf<Omit<Mcp, "transport">>().not.toExtend<Options>();
+      expectTypeOf<Mcp & Inject>().not.toExtend<Options>();
+      expectTypeOf<Web & Inject>().not.toExtend<Options>();
+      expectTypeOf<None & Inject>().not.toExtend<Options>();
+      expectTypeOf<Web & { allowMessages: true }>().not.toExtend<Options>();
+      expectTypeOf<None & { allowMessages: true }>().not.toExtend<Options>();
+      expectTypeOf<
+        keyof Awaited<ReturnType<typeof bootViewerView>>
+      >().toEqualTypeOf<"dispose">();
+      expectTypeOf<
+        keyof Awaited<ReturnType<typeof editorViewEntry.bootEditorView>>
+      >().toEqualTypeOf<"dispose">();
     });
 
     it("narrows ViewerViewRuntime strictly to read-only members and ViewerSessionMeta to { status, bundle }", async () => {
@@ -116,6 +201,7 @@ describe(
         | "subscribe"
         | "subscribeHostContext"
         | "scheduleModelContext"
+        | "createEmbeddedSessionHostBridge"
         | "query"
         | "close"
       >();
@@ -206,6 +292,7 @@ describe(
       // Runtime key boundary: strictly no apply or save
       expect(Object.keys(runtime).sort()).toEqual([
         "close",
+        "createEmbeddedSessionHostBridge",
         "current",
         "hostContext",
         "query",
@@ -215,6 +302,8 @@ describe(
       ]);
       expect("apply" in runtime).toBe(false);
       expect("save" in runtime).toBe(false);
+      expect("viewClient" in runtime).toBe(false);
+      expect("editorRuntime" in runtime).toBe(false);
 
       // Host context initial value & updates
       expect(runtime.hostContext).toEqual({ theme: "light" });
@@ -289,6 +378,10 @@ describe(
       await closePromise;
       expect(observed).toHaveLength(1);
       expect(observed[0]!.meta.status).toBe("closed");
+      expect(Object.keys(observed[0]!.meta).sort()).toEqual([
+        "bundle",
+        "status",
+      ]);
       expect(container.textContent).toBe("Read-Only Doc:closed");
 
       handle.dispose();

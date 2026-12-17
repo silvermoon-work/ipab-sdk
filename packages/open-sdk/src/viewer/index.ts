@@ -19,8 +19,6 @@ export { readOpenFile, type OpenHostContext } from "../host.js";
 export {
   parseOpenInput,
   runViewer,
-  type OpenEmbeddedViewsConfig,
-  type OpenEmbeddedViewsOptions,
   type OpenShutdownRequestHandler,
   type RunViewerOptions,
   type ShutdownDecision,

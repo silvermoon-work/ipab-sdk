@@ -7,7 +7,6 @@ import {
   DEFAULT_EMBED_AUTO_HEIGHT_SIZING as INDEX_DEFAULT_AUTO_HEIGHT,
   DEFAULT_EMBED_CONTROL_PARAMS as INDEX_DEFAULT_CONTROL_PARAMS,
   DEFAULT_EMBED_LIMITS_CONFIG as INDEX_DEFAULT_LIMITS,
-  EMBEDDED_VIEW_PROTOCOL as INDEX_LEGACY_PROTOCOL,
 } from "../src/index.js";
 import {
   connectMcpAppView,
@@ -19,7 +18,6 @@ import {
   DEFAULT_EMBED_CONTROL_PARAMS,
   DEFAULT_EMBED_LIMITS_CONFIG,
   EMBEDDED_SESSION_HOST_INFO,
-  EMBEDDED_VIEW_PROTOCOL as VIEW_LEGACY_PROTOCOL,
   IPAB_EMBED_CAPABILITY,
   IPAB_EMBED_CHANNEL_NAME,
   IPAB_EMBED_SHELL_PROTOCOL,
@@ -1463,7 +1461,6 @@ describe(
       expect(INDEX_DEFAULT_AUTO_HEIGHT).toBe(DEFAULT_EMBED_AUTO_HEIGHT_SIZING);
       expect(INDEX_DEFAULT_CONTROL_PARAMS).toBe(DEFAULT_EMBED_CONTROL_PARAMS);
       expect(INDEX_DEFAULT_LIMITS).toBe(DEFAULT_EMBED_LIMITS_CONFIG);
-      expect(INDEX_LEGACY_PROTOCOL).toBe(VIEW_LEGACY_PROTOCOL);
     });
 
     it("normalizes session and target open requests with zero undefined fields", () => {
@@ -1664,7 +1661,6 @@ describe(
     it("resolves limits, detach, and events requests with exact defaults and overrides", () => {
       const defaults = resolveEmbedLimitsConfig();
       expect(defaults).toEqual({
-        maxEmbedDepth: 1,
         maxEmbedsPerParent: 4,
         ephemeralCleanupGraceMs: 1_500,
         httpMountTimeoutMs: 3_000,
@@ -1730,9 +1726,6 @@ describe(
       });
 
       // Invalid limits and negative values reject.
-      expect(() => resolveEmbedLimitsConfig({ maxEmbedDepth: -1 })).toThrow(
-        RangeError,
-      );
       expect(() => resolveEmbedLimitsConfig({ maxEmbedsPerParent: 0 })).toThrow(
         RangeError,
       );
@@ -2966,78 +2959,36 @@ describe(
   },
 );
 
-describe(
-  "TC-E25: browser purity and legacy EmbeddedView @deprecated annotations",
-  { tags: ["unit"] },
-  () => {
-    it("emits zero node:* or server SDK runtime imports from embedded-session modules", async () => {
-      for (const relPath of [
-        "src/embedded-session-types.ts",
-        "src/embedded-session-host.ts",
-        "src/view.ts",
-      ]) {
-        const source = await readFile(resolve(packageRoot, relPath), "utf8");
-        const runtime = transpileModule(source, {
-          compilerOptions: { module: ModuleKind.ESNext },
-        }).outputText;
-        expect(runtime).not.toMatch(/from\s+["']node:/);
-        expect(runtime).not.toMatch(/from\s+["']@ipab\//);
-        expect(runtime).not.toMatch(/from\s+["']@modelcontextprotocol\//);
-        expect(runtime).not.toMatch(/from\s+["']zod["']/);
-      }
-      // Verify zero srcdoc references in embedded-session-host.ts or embedded-session-types.ts
-      const hostSource = await readFile(
-        resolve(packageRoot, "src/embedded-session-host.ts"),
-        "utf8",
-      );
-      const typesSource = await readFile(
-        resolve(packageRoot, "src/embedded-session-types.ts"),
-        "utf8",
-      );
-      expect(hostSource).not.toMatch(/\bsrcdoc\b/i);
-      expect(typesSource).not.toMatch(/\bsrcdoc\b/i);
-      expect(typesSource).not.toMatch(/\bfetchHtml\b/i);
-    });
-
-    it("marks legacy single-file srcdoc EmbeddedView exports @deprecated in JSDoc", async () => {
-      const serverSource = await readFile(
-        resolve(packageRoot, "src/embedded-view.ts"),
-        "utf8",
-      );
-      const hostSource = await readFile(
-        resolve(packageRoot, "src/embedded-view-host.ts"),
-        "utf8",
-      );
-
-      for (const symbol of [
-        "EMBEDDED_VIEW_PROTOCOL",
-        "createEmbeddedViewRegistry",
-        "createEmbeddedViewTool",
-        "injectEmbeddedViewCsp",
-        "wrapEmbeddedViewModule",
-      ]) {
-        expect(serverSource).toMatch(
-          new RegExp(
-            `@deprecated[\\s\\S]{0,220}export\\s+(?:const|function)\\s+${symbol}\\b`,
-          ),
-        );
-      }
-
-      for (const symbol of [
-        "EMBEDDED_VIEW_PROTOCOL",
-        "detectEmbeddedViewSupport",
-        "createEmbeddedViewHost",
-        "connectEmbeddedView",
-      ]) {
-        expect(hostSource).toMatch(
-          new RegExp(
-            `@deprecated[\\s\\S]{0,220}export\\s+(?:const|function)\\s+${symbol}\\b`,
-          ),
-        );
-      }
-    });
-  },
-);
+describe("TC-E25: browser purity", { tags: ["unit"] }, () => {
+  it("emits zero node:* or server SDK runtime imports from embedded-session modules", async () => {
+    for (const relPath of [
+      "src/embedded-session-types.ts",
+      "src/embedded-session-host.ts",
+      "src/view.ts",
+    ]) {
+      const source = await readFile(resolve(packageRoot, relPath), "utf8");
+      const runtime = transpileModule(source, {
+        compilerOptions: { module: ModuleKind.ESNext },
+      }).outputText;
+      expect(runtime).not.toMatch(/from\s+["']node:/);
+      expect(runtime).not.toMatch(/from\s+["']@ipab\//);
+      expect(runtime).not.toMatch(/from\s+["']@modelcontextprotocol\//);
+      expect(runtime).not.toMatch(/from\s+["']zod["']/);
+    }
+    // Verify zero srcdoc references in embedded-session-host.ts or embedded-session-types.ts
+    const hostSource = await readFile(
+      resolve(packageRoot, "src/embedded-session-host.ts"),
+      "utf8",
+    );
+    const typesSource = await readFile(
+      resolve(packageRoot, "src/embedded-session-types.ts"),
+      "utf8",
+    );
+    expect(hostSource).not.toMatch(/\bsrcdoc\b/i);
+    expect(typesSource).not.toMatch(/\bsrcdoc\b/i);
+    expect(typesSource).not.toMatch(/\bfetchHtml\b/i);
+  });
+});
 
 describe(
   "TC-12: EmbedDetachDirtyPolicy decoupling validation",

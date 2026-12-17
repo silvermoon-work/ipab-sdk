@@ -32,14 +32,15 @@ Viewers and writable Editors stay cleanly separated at both the type and runtime
 levels while sharing the underlying `ipab.mcp` channel, draining, and MCP Apps
 handshake:
 
-| Subpath                        | Side    | Purpose                                                                                                                                                                                                                                                                                                                      |
-| ------------------------------ | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@ipab/open-sdk/viewer`        | Node    | Read-only Viewer API: `ViewerCodec` (`{ type, load }` only), `ViewerQuery`, `ViewerViewDeclaration`, `ViewerDefinition`, `ViewerSessionOutcome`, `defineViewer`, `runViewer`, `supportedTypes`, `readOpenFile`. Never registers `save`, `operators`, `session_suspend`, or draft tools; `close` submits `inputCid` directly. |
-| `@ipab/open-sdk/viewer/view`   | Browser | Read-only Viewer runtime: `ViewerSessionMeta` (`{ status, bundle }` only), `ViewerViewState`, `ViewerViewRuntime` (`current`, `hostContext`, `subscribe`, `subscribeHostContext`, `scheduleModelContext`, `createEmbeddedSessionHostBridge`, `query`, `close`; no `apply`/`save`), `ViewerViewMount`, `bootViewerView`.      |
-| `@ipab/open-sdk/editor`        | Node    | Writable Editor API: `BundleCodec` (extends `ViewerCodec`), `EditorQuery`, `EditorOperator`, `EditorViewDeclaration`, `EditorDefinition`, `OpenSaveResult`, `OpenSessionOutcome`, `defineEditor`, `runEditor`, `supportedTypes`, `readOpenFile`, plus `createOpenSession` / `createHostStorage`.                             |
-| `@ipab/open-sdk/editor/view`   | Browser | Writable Editor runtime: `OpenSessionMeta`, `OpenSessionViewState`, `EditorViewRuntime` (extends `ViewerViewRuntime` with `apply` and `save`), `EditorViewMount`, `bootEditorView`, `subscribeOpenSessionUpdates`.                                                                                                           |
-| `@ipab/open-sdk` (`.`)         | Node    | Combined root entrypoint exporting both Viewer and Editor Node APIs.                                                                                                                                                                                                                                                         |
-| `@ipab/open-sdk/mcp-apps/view` | Browser | Combined browser entrypoint exporting both `bootViewerView` and `bootEditorView`.                                                                                                                                                                                                                                            |
+| Subpath                        | Side    | Purpose                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------------------ | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@ipab/open-sdk/viewer`        | Node    | Read-only Viewer API: `ViewerCodec` (`{ type, load }` only), `ViewerQuery`, `ViewerViewDeclaration`, `ViewerDefinition`, `ViewerSessionOutcome`, `defineViewer`, `runViewer`, `supportedTypes`, `readOpenFile`. Never registers `save`, `operators`, `session_suspend`, or draft tools; `close` submits `inputCid` directly.                                      |
+| `@ipab/open-sdk/viewer/view`   | Browser | Read-only Viewer runtime: `ViewerSessionMeta` (`{ status, bundle }` only), `ViewerViewState`, `ViewerViewRuntime` (`current`, `hostContext`, `subscribe`, `subscribeHostContext`, `scheduleModelContext`, `createEmbeddedSessionHostBridge`, `query`, `close`; no `apply`/`save`), `ViewerViewMount`, `bootViewerView`.                                           |
+| `@ipab/open-sdk/editor`        | Node    | Writable Editor API: `BundleCodec` (extends `ViewerCodec`), `EditorQuery`, `EditorOperator`, `EditorViewDeclaration`, `EditorDefinition`, `OpenSaveResult`, `OpenSessionOutcome`, `defineEditor`, `runEditor`, `parseOpenInput`, `supportedTypes`, `readOpenFile`, `createCardPreviewPatch`, `isOpenSavePatch`, plus `createOpenSession` and `createHostStorage`. |
+| `@ipab/open-sdk/editor/view`   | Browser | Writable Editor runtime: `OpenSessionMeta`, `OpenSessionViewState`, `EditorViewRuntime` (extends `ViewerViewRuntime` with `apply` and `save`), `EditorViewMount`, `bootEditorView`, `connectMcpAppView`, `subscribeOpenSessionUpdates`, `OPEN_SESSION_UPDATED_NOTIFICATION`, `OpenViewSyncError`, and `McpAppRpcError`.                                           |
+| `@ipab/open-sdk/mcp-apps`      | Node    | Low-level MCP server builders and Layer 1 helpers for Open sessions: `createViewerMcpServer`, `createEditorMcpServer`, `createAppAssetReader`, `hasMcpAppsUiCapability`, `normalizeAssetRoot`, `normalizeCsp`, and MCP Apps protocol constants (`IPAB_MCP_CHANNEL_NAME`, `MCP_APPS_PROTOCOL_VERSION`, `DEFAULT_MCP_APP_ASSET_ROOT`).                              |
+| `@ipab/open-sdk/mcp-apps/view` | Browser | Combined browser entrypoint exporting both `bootViewerView` and `bootEditorView`, along with `connectMcpAppView`, `subscribeOpenSessionUpdates`, `OPEN_SESSION_UPDATED_NOTIFICATION`, `OpenViewSyncError`, `McpAppRpcError`, and embedded session bridge types.                                                                                                   |
+| `@ipab/open-sdk` (`.`)         | Node    | Combined root entrypoint exporting both Viewer and Editor Node APIs.                                                                                                                                                                                                                                                                                              |
 
 ### Read-only Viewer quick start (`@ipab/open-sdk/viewer` & `@ipab/open-sdk/viewer/view`)
 
@@ -287,8 +288,7 @@ the updated App SDK types, Open SDK and CLI through the normal separately
 authorized release gates, then explicitly update the application's SDK
 dependency and run under a CLI carrying the channel identity passthrough.
 Upgrading only Open SDK on an older CLI yields `null`, which identity-required
-snapshots must reject. No version, dist-tag, consumer, or running Daemon is
-changed by this source update.
+snapshots must reject.
 
 ### Native tool results and image arguments
 
@@ -492,8 +492,8 @@ Non-MCP handles yield a degraded bridge. The Viewer remains read-only for the
 parent document. Child tools use the child transport, not the parent runtime.
 Request read-only access when opening the child if required. Child chat is
 disabled unless explicitly authorized with `allowMessages: true`. See
-[Layer 1 embedding](../mcp-apps-sdk/README.md#embedding-a-child-session) for
-attachment permissions and host options.
+[Layer 1 embedding](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/mcp-apps-sdk/README.md#embedding-a-child-session)
+for attachment permissions and host options.
 
 Before removing a tab, `await bridge.teardown("tab closed")`; remove the iframe
 and send `detach` in `finally`, even on timeout. `runtime.close()` calls the

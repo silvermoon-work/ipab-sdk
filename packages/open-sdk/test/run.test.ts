@@ -1,10 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { IpabChannel, JsonRpcMessage, VfsNode } from "@ipab/app-sdk";
-import {
-  createEmbeddedViewRegistry,
-  createIpabChannelTransport,
-} from "@ipab/mcp-apps-sdk";
+import { createIpabChannelTransport } from "@ipab/mcp-apps-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import {
   defineEditor,
@@ -326,7 +323,7 @@ describe(
       ).rejects.toThrow("not both");
     });
 
-    it("forwards argv, metadata, bare embeddedViews registry, signal, and onDiagnostic in runEditor", async () => {
+    it("forwards argv, metadata, signal, and onDiagnostic in runEditor", async () => {
       const host = createMockHost();
       const controller = new AbortController();
       const diagnostics: string[] = [];
@@ -336,7 +333,6 @@ describe(
         argv: [BUNDLE_CID, "--no-open"],
         context: host.context,
         metadata: { source: "test" },
-        embeddedViews: createEmbeddedViewRegistry([]),
         signal: controller.signal,
         onDiagnostic: (msg) => diagnostics.push(msg),
       });
@@ -344,11 +340,6 @@ describe(
       const clientChannel = await host.channelReady;
       const client = new Client({ name: "runner-opts", version: "1.0.0" });
       await client.connect(createIpabChannelTransport(clientChannel));
-
-      const tools = await client.listTools();
-      expect(tools.tools.map((t) => t.name)).toContain(
-        "ipab_embedded_view_load",
-      );
 
       // Save with no changes -> unchanged branch in MCP save tool
       const unchangedSave = await client.callTool({

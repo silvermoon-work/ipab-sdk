@@ -385,8 +385,6 @@ export interface EmbedEventsResponse {
 }
 
 export interface EmbedLimitsConfig {
-  /** @deprecated Parsed for legacy peers only. New hosts authorize each parent independently. */
-  readonly maxEmbedDepth: number;
   readonly maxEmbedsPerParent: number;
   readonly ephemeralCleanupGraceMs: number;
   readonly httpMountTimeoutMs: number;
@@ -398,7 +396,6 @@ export interface EmbedLimitsConfig {
 }
 
 export const DEFAULT_EMBED_LIMITS_CONFIG: EmbedLimitsConfig = Object.freeze({
-  maxEmbedDepth: 1,
   maxEmbedsPerParent: 4,
   ephemeralCleanupGraceMs: 1_500,
   httpMountTimeoutMs: 3_000,
@@ -626,10 +623,6 @@ export function resolveEmbedLimitsConfig(
     return { ...DEFAULT_EMBED_LIMITS_CONFIG };
   }
   return {
-    maxEmbedDepth: assertNonNegativeSafeInteger(
-      input.maxEmbedDepth ?? DEFAULT_EMBED_LIMITS_CONFIG.maxEmbedDepth,
-      "limits.maxEmbedDepth",
-    ),
     maxEmbedsPerParent: assertPositiveSafeInteger(
       input.maxEmbedsPerParent ??
         DEFAULT_EMBED_LIMITS_CONFIG.maxEmbedsPerParent,

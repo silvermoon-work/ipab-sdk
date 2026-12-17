@@ -15,25 +15,25 @@ dependencies.
 | [`@ipab/open-sdk`](./packages/open-sdk)                   | Layer 2 IPAB Open document domain framework (Viewer & Editor) built on `@ipab/app-sdk` and `@ipab/mcp-apps-sdk`. |
 | [`@ipab/web-app-sdk`](./packages/web-app-sdk)             | Local browser bridge for trusted Node IPAB applications.                                                         |
 
-## Dependency boundary and migration
+## Dependency boundary
 
 The package graph is acyclic: `@ipab/mcp-apps-sdk` and `@ipab/web-app-sdk`
 depend on Layer 0 `@ipab/app-sdk`; `@ipab/open-sdk` depends on Layer 0 and
 `@ipab/mcp-apps-sdk`; `@ipab/bundle-preview-ui` is independent of those SDKs.
-Dependencies within this repository use `workspace:*`. Layer 0 depends only on
-the exact registry version `@ipab/app-protocol@0.1.0-rc.0`, owned by core
-`silvermoon-work/ipab`. That protocol has no runtime dependencies and does not
-depend on the SDK. SDK development or tests consuming the core CLI and bundle
-tools from the registry do not create a package cycle. Cross-repository
+Dependencies within this repository use `workspace:*`.
+
+Core IPAB `0.1.0` packages (`@ipab/app-protocol`, `@ipab/bundle`,
+`@ipab/bundle-builder`, `@ipab/cli`, `@ipab/ipfs-store`) are published on npm
+and consumed via `catalog:` in `pnpm-workspace.yaml`. Layer 0 `@ipab/app-sdk`
+depends only on `@ipab/app-protocol` (`0.1.0`), which is owned by core
+`silvermoon-work/ipab`, has zero runtime dependencies, and does not depend on
+the SDK. All four entry points (both packages' root and `/protocol`) share one
+`IpabAbiError` constructor. SDK development or tests consuming core CLI and
+bundle tools from the registry do not create a package cycle. Cross-repository
 relative, `file:`, or `link:` dependencies are not used.
 
-The `@ipab/app-sdk@0.1.0-rc.2` candidate preserves existing public exports, ABI
-and wire/error behavior while moving protocol ownership to core. All four entry
-points (both packages' root and `/protocol`) share one `IpabAbiError`
-constructor. The dependency/ownership change warrants a new candidate, not
-republishing `0.1.0-rc.1`. No release is authorized. See
-[Contributing](./CONTRIBUTING.md#releasing) for the required release order and
-registry dependency blocker.
+See [Contributing](./CONTRIBUTING.md#releasing) for the release order and
+Trusted Publishing release gates.
 
 ## Development
 
@@ -52,9 +52,10 @@ pnpm test-package-smoke
 pnpm check-release
 ```
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) and
-[docs/agent-project.md](./docs/agent-project.md) for maintenance, testing, and
-release conventions.
+See [CONTRIBUTING.md](./CONTRIBUTING.md), [CHANGELOG.md](./CHANGELOG.md),
+[SECURITY.md](./SECURITY.md), and
+[docs/agent-project.md](./docs/agent-project.md) for maintenance, testing,
+security, and release conventions.
 
 ## License
 

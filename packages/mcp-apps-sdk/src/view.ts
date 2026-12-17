@@ -87,32 +87,6 @@ export {
   type EmbedWidthPolicy,
   type McpAppIpabHostExtension,
 } from "./embedded-session-types.js";
-export {
-  connectEmbeddedView,
-  createEmbeddedViewHost,
-  detectEmbeddedViewSupport,
-  EMBEDDED_VIEW_PROTOCOL,
-  type ConnectEmbeddedViewOptions,
-  type CreateEmbeddedViewHostOptions,
-  type EmbeddedViewChildDocumentLike,
-  type EmbeddedViewChildErrorEventLike,
-  type EmbeddedViewChildRejectionEventLike,
-  type EmbeddedViewChildWindowLike,
-  type EmbeddedViewClient,
-  type EmbeddedViewContainerLike,
-  type EmbeddedViewDocumentLike,
-  type EmbeddedViewHost,
-  type EmbeddedViewHostState,
-  type EmbeddedViewHostStatus,
-  type EmbeddedViewIframeContentWindowLike,
-  type EmbeddedViewIframeLike,
-  type EmbeddedViewMountParams,
-  type EmbeddedViewResizeObserverLike,
-  type EmbeddedViewStyleLike,
-  type EmbeddedViewSupportResult,
-  type EmbeddedViewSupportStatus,
-  type EmbeddedViewWindowLike,
-} from "./embedded-view-host.js";
 import type { McpAppIpabHostExtension } from "./embedded-session-types.js";
 import {
   isRecord,

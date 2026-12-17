@@ -1,12 +1,9 @@
 # @ipab/web-app-sdk
 
-`0.1.0-rc.0` is published on the `rc` channel (renamed from `@ipab/web-app`,
-whose last published `rc` was `0.1.0-rc.7`). Node >=22.20.0 is unchanged.
-
 A standalone local Web App SDK for **trusted Node IPAB Apps** that need a
-self-hosted local browser UI independent of MCP or Open workflows. It aligns
-with Layer 0 [`@ipab/app-sdk`](../app-sdk) while keeping full backward
-compatibility with legacy `WebAppContext` callers.
+self-hosted local browser UI independent of MCP or Open workflows. Requires
+Node.js >=22.20.0. Built on Layer 0
+[`@ipab/app-sdk`](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/app-sdk/README.md).
 
 This is not a Node sandbox and does not make an untrusted application safe. The
 browser author page runs in an opaque `sandbox="allow-scripts allow-forms"`
@@ -34,7 +31,7 @@ const text = {
 
 await runWebApp({
   // Optional: omit to use globalThis.ipab via @ipab/app-sdk getAppContext(),
-  // or pass an IpabAppContext or legacy WebAppContext ({ appCid, readFile }).
+  // or pass an explicit IpabAppContext.
   frontendRoot: "resources/web",
   handlers: {
     greet: defineWebAppMethod({
@@ -116,7 +113,9 @@ Optional service-owner hooks leave all defaults above unchanged:
 `handleSignals: false` lets an enclosing owner manage process signals instead.
 That owner must provide cancellation and await cleanup. For MCP or Open Apps
 that participate in Agent Host workflows, use
-[`@ipab/mcp-apps-sdk`](../mcp-apps-sdk) or [`@ipab/open-sdk`](../open-sdk)
+[`@ipab/mcp-apps-sdk`](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/mcp-apps-sdk/README.md)
+or
+[`@ipab/open-sdk`](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/open-sdk/README.md)
 instead.
 
 Only safe relative paths below the configured bundle frontend root are read.

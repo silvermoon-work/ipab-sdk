@@ -70,6 +70,11 @@ describe(
           put: vi.fn(),
           openChannel: vi.fn(),
         },
+        {
+          appCid: "bafy123",
+          get: vi.fn(),
+          output: { writeFile: vi.fn(), link: vi.fn() },
+        },
       ]) {
         setGlobalIpab(invalid);
         expect(hasAppContext()).toBe(false);

@@ -40,8 +40,6 @@ export {
 export {
   parseOpenInput,
   runEditor,
-  type OpenEmbeddedViewsConfig,
-  type OpenEmbeddedViewsOptions,
   type OpenShutdownRequestHandler,
   type RunEditorOptions,
   type ShutdownDecision,

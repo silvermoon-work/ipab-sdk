@@ -228,6 +228,47 @@ const STYLES = `
 }
 `;
 
+const SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
+const SAFE_DATA_IMAGE_RE =
+  /^data:image\/[a-z0-9.+-]+(?:;[a-z0-9.+-]+(?:=[a-z0-9.+-]+)?)*,/i;
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function isSafeImageSrc(src: string): boolean {
+  if (src.length === 0 || src.trim() !== src || hasControlChar(src)) {
+    return false;
+  }
+  if (src.startsWith("//") || src.startsWith("\\\\")) {
+    return false;
+  }
+  const schemeMatch = SCHEME_RE.exec(src);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1]!.toLowerCase();
+    if (scheme === "http" || scheme === "https" || scheme === "blob") {
+      try {
+        new URL(src);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (scheme === "data") {
+      return SAFE_DATA_IMAGE_RE.test(src);
+    }
+    return false;
+  }
+  const firstDelimiter = src.search(/[/?#]/);
+  const beforeDelimiter =
+    firstDelimiter === -1 ? src : src.slice(0, firstDelimiter);
+  return !beforeDelimiter.includes(":");
+}
+
 function isPositiveDimension(
   value: number | null | undefined,
 ): value is number {
@@ -569,7 +610,11 @@ export class IpabBundleSnapshotsElement extends BaseHTMLElement {
     onError: () => void,
   ): void {
     if (item.src !== undefined && item.src.length > 0) {
-      onResolved(item.src);
+      if (isSafeImageSrc(item.src)) {
+        onResolved(item.src);
+      } else {
+        onError();
+      }
       return;
     }
 
@@ -594,7 +639,7 @@ export class IpabBundleSnapshotsElement extends BaseHTMLElement {
     }
 
     if (typeof result === "string") {
-      if (result.length > 0) {
+      if (isSafeImageSrc(result)) {
         this._resolvedSrcCache.set(item.id, result);
         onResolved(result);
       } else {
@@ -606,7 +651,7 @@ export class IpabBundleSnapshotsElement extends BaseHTMLElement {
     void result.then(
       (resolved) => {
         if (this._renderVersion !== version) return;
-        if (resolved.length > 0) {
+        if (isSafeImageSrc(resolved)) {
           this._resolvedSrcCache.set(item.id, resolved);
           onResolved(resolved);
         } else {
@@ -673,7 +718,7 @@ export class IpabBundleSnapshotsElement extends BaseHTMLElement {
       stage.style.aspectRatio = `${String(thumbnail.width)} / ${String(thumbnail.height)}`;
     }
 
-    if (this._thumbnailFailed) {
+    if (this._thumbnailFailed || !isSafeImageSrc(thumbnail.src)) {
       stage.appendChild(
         this.createErrorPlaceholder("Failed to load preview thumbnail.", () => {
           this._thumbnailFailed = false;

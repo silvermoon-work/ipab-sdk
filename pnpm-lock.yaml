@@ -187,11 +187,11 @@ catalogs:
       specifier: 10.0.1
       version: 10.0.1
     '@ipab/app-protocol':
-      specifier: 0.1.0-rc.0
-      version: 0.1.0-rc.0
+      specifier: 0.1.0
+      version: 0.1.0
     '@ipab/bundle':
-      specifier: 0.1.0-rc.15
-      version: 0.1.0-rc.15
+      specifier: 0.1.0
+      version: 0.1.0
     '@modelcontextprotocol/sdk':
       specifier: 1.32.2
       version: 1.32.2
@@ -262,7 +262,7 @@ importers:
         version: 10.0.1(eslint@10.15.0(supports-color@10.2.2))
       '@ipab/app-protocol':
         specifier: 'catalog:'
-        version: 0.1.0-rc.0
+        version: 0.1.0
       '@ipab/app-sdk':
         specifier: workspace:*
         version: link:packages/app-sdk
@@ -328,7 +328,7 @@ importers:
     dependencies:
       '@ipab/app-protocol':
         specifier: 'catalog:'
-        version: 0.1.0-rc.0
+        version: 0.1.0
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -405,7 +405,7 @@ importers:
         version: link:../app-sdk
       '@ipab/bundle':
         specifier: 'catalog:'
-        version: 0.1.0-rc.15(supports-color@10.2.2)
+        version: 0.1.0(supports-color@10.2.2)
       '@ipab/mcp-apps-sdk':
         specifier: workspace:*
         version: link:../mcp-apps-sdk
@@ -619,16 +619,16 @@ packages:
     resolution: {integrity: sha512-bV0Tgo9K4hfPCek+aMAn81RppFKv2ySDQeMoSZuvTASywNTnVJCArCZE2FWqpvIatKu7VMRLWlR1EazvVhDyhQ==}
     engines: {node: '>=18.18'}
 
-  '@ipab/app-protocol@0.1.0-rc.0':
-    resolution: {integrity: sha512-LkNItMyyuSxfsEZ5HyACAtwBqO/A5O5M/ZneVsrjm33DO7abGO4RFGBeeyqeLIh0/6i6mCMk8n3Jh4/Gl43vdw==}
+  '@ipab/app-protocol@0.1.0':
+    resolution: {integrity: sha512-Rd2845fVIEGiRDkffzoC2Dwf7d5Doa7fSMmQ8nnhBs1viJmvZUETBDRs4Sb9Gda46Zpn5zQD6FZJyG/fOSmxdQ==}
     engines: {node: '>=22.20.0'}
 
-  '@ipab/bundle@0.1.0-rc.15':
-    resolution: {integrity: sha512-V7/+AJM/4Dzt2dVsB46/TrLNDeyVr8sMx3Y3Qbto4097wvfuirTogmGKzc+NLMJN7SVXDElHhp3O0U8RP2QeCA==}
+  '@ipab/bundle@0.1.0':
+    resolution: {integrity: sha512-4cbkrW/1CsA7ycvcXrsw3EB9w4GJJysSmZBOg0KaeMet+RhvTtqPrYrqQLbOPjnMCnr22KMb7tjobfAzVmhacA==}
     engines: {node: '>=22.20.0'}
 
-  '@ipab/ipfs-store@0.1.0-rc.10':
-    resolution: {integrity: sha512-NGo0N8H5xYJxrWSHsU7QqRrHn8qRl89/Q3tube80ubDcpbSwASA6Y2s1X/mECXIFyA+VpFPe6Z3ktYNmvWmfoQ==}
+  '@ipab/ipfs-store@0.1.0':
+    resolution: {integrity: sha512-7d9lTYgqg2Uzc6jMXSu2fRZc7OxicxnNqZSZnpSRSN5ENysYZDVACNskyMEgiJcAbH2qnUFfEIKwFKhVmwYNRw==}
     engines: {node: '>=22.20.0'}
 
   '@ipld/dag-cbor@10.0.2':
@@ -2838,11 +2838,11 @@ snapshots:
 
   '@humanwhocodes/retry@0.4.3': {}
 
-  '@ipab/app-protocol@0.1.0-rc.0': {}
+  '@ipab/app-protocol@0.1.0': {}
 
-  '@ipab/bundle@0.1.0-rc.15(supports-color@10.2.2)':
+  '@ipab/bundle@0.1.0(supports-color@10.2.2)':
     dependencies:
-      '@ipab/ipfs-store': 0.1.0-rc.10(supports-color@10.2.2)
+      '@ipab/ipfs-store': 0.1.0(supports-color@10.2.2)
       '@ipld/dag-cbor': 10.0.2
       ajv: 8.20.0
       multiformats: 14.0.5
@@ -2852,7 +2852,7 @@ snapshots:
       - encoding
       - supports-color
 
-  '@ipab/ipfs-store@0.1.0-rc.10(supports-color@10.2.2)':
+  '@ipab/ipfs-store@0.1.0(supports-color@10.2.2)':
     dependencies:
       '@helia/block-brokers': 5.2.4
       '@helia/http': 3.0.4

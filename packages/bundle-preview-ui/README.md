@@ -2,7 +2,20 @@
 
 Framework-agnostic Web Component (`<ipab-bundle-snapshots>`) and optional React
 wrapper (`<BundleSnapshotsView />`) for rendering IPAB Bundle preview snapshots
-and fallback thumbnails.
+and fallback thumbnails. Requires Node.js >=22.20.0.
+
+## Installation
+
+```sh
+pnpm add @ipab/bundle-preview-ui
+```
+
+## Exports
+
+- `@ipab/bundle-preview-ui`: Web Component registration
+  (`registerBundleSnapshotsElement`) and snapshot/thumbnail types.
+- `@ipab/bundle-preview-ui/react`: Optional React wrapper component
+  (`BundleSnapshotsView`, requires `react >= 18`).
 
 ## Highlights
 

@@ -26,8 +26,6 @@ import {
   createAppAssetReader,
   createEditorMcpServer,
   createViewerMcpServer,
-  type OpenEmbeddedViewsConfig,
-  type OpenEmbeddedViewsOptions,
 } from "./mcp-apps/index.js";
 import {
   createOpenSession,
@@ -50,13 +48,7 @@ interface ShutdownFlushAwareContext {
   waitForShutdownResponseFlush?(): Promise<void>;
 }
 
-export type {
-  OpenEmbeddedViewsConfig,
-  OpenEmbeddedViewsOptions,
-  ShutdownDecision,
-  ShutdownRequest,
-  ShutdownRequestReason,
-};
+export type { ShutdownDecision, ShutdownRequest, ShutdownRequestReason };
 
 export type OpenShutdownRequestHandler<Model = unknown> = (
   request: ShutdownRequest,
@@ -71,8 +63,6 @@ export interface RunViewerOptions<Model = unknown> {
   /** Optional Layer 0 context; defaults to globalThis.ipab via getAppContext(). */
   readonly context?: IpabAppContext;
   readonly metadata?: Readonly<Record<string, unknown>>;
-  /** Optional embedded-view registry/config; registers ipab_embedded_view_load automatically. */
-  readonly embeddedViews?: OpenEmbeddedViewsConfig;
   readonly signal?: AbortSignal;
   readonly onDiagnostic?: (message: string) => void;
   readonly onShutdownRequest?: OpenShutdownRequestHandler<Model>;
@@ -86,8 +76,6 @@ export interface RunEditorOptions<Model = unknown> {
   /** Optional Layer 0 context; defaults to globalThis.ipab via getAppContext(). */
   readonly context?: IpabAppContext;
   readonly metadata?: Readonly<Record<string, unknown>>;
-  /** Optional embedded-view registry/config; registers ipab_embedded_view_load automatically. */
-  readonly embeddedViews?: OpenEmbeddedViewsConfig;
   readonly signal?: AbortSignal;
   readonly onDiagnostic?: (message: string) => void;
   readonly onShutdownRequest?: OpenShutdownRequestHandler<Model>;
@@ -284,7 +272,6 @@ async function runOpenLifecycle<Model>(options: {
   readonly argv?: readonly string[];
   readonly context?: IpabAppContext;
   readonly metadata?: Readonly<Record<string, unknown>>;
-  readonly embeddedViews?: OpenEmbeddedViewsConfig;
   readonly signal?: AbortSignal;
   readonly onDiagnostic?: (message: string) => void;
   readonly onShutdownRequest?: OpenShutdownRequestHandler<Model>;
@@ -376,19 +363,7 @@ async function runOpenLifecycle<Model>(options: {
     options.signal?.addEventListener("abort", interrupt, { once: true });
 
     const readAppAsset = createAppAssetReader(hostContext);
-    const embeddedViews: OpenEmbeddedViewsOptions | undefined =
-      options.embeddedViews !== undefined
-        ? "registry" in options.embeddedViews
-          ? {
-              ...options.embeddedViews,
-              context: options.embeddedViews.context ?? hostContext,
-            }
-          : { registry: options.embeddedViews, context: hostContext }
-        : undefined;
-    const serverOptions = {
-      readAppAsset,
-      ...(embeddedViews !== undefined ? { embeddedViews } : {}),
-    };
+    const serverOptions = { readAppAsset };
     server =
       options.mode === "viewer"
         ? createViewerMcpServer(options.definition, session, serverOptions)
@@ -609,9 +584,6 @@ export async function runViewer<Model>(
     ...(options.argv !== undefined ? { argv: options.argv } : {}),
     ...(options.context !== undefined ? { context: options.context } : {}),
     ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
-    ...(options.embeddedViews !== undefined
-      ? { embeddedViews: options.embeddedViews }
-      : {}),
     ...(options.signal !== undefined ? { signal: options.signal } : {}),
     ...(options.onDiagnostic !== undefined
       ? { onDiagnostic: options.onDiagnostic }
@@ -639,9 +611,6 @@ export async function runEditor<Model>(
     ...(options.argv !== undefined ? { argv: options.argv } : {}),
     ...(options.context !== undefined ? { context: options.context } : {}),
     ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
-    ...(options.embeddedViews !== undefined
-      ? { embeddedViews: options.embeddedViews }
-      : {}),
     ...(options.signal !== undefined ? { signal: options.signal } : {}),
     ...(options.onDiagnostic !== undefined
       ? { onDiagnostic: options.onDiagnostic }

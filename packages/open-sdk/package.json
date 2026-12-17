@@ -5,6 +5,15 @@
   "type": "module",
   "description": "IPAB Open document domain framework built on @ipab/app-sdk and @ipab/mcp-apps-sdk.",
   "license": "MIT",
+  "keywords": [
+    "ipab",
+    "sdk",
+    "open-sdk",
+    "mcp-apps",
+    "viewer",
+    "editor",
+    "bundle"
+  ],
   "files": [
     "dist",
     "src"

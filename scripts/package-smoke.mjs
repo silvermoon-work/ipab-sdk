@@ -18,7 +18,7 @@ for (const name of names) {
   );
   if (name === "@ipab/app-sdk") {
     assert.deepEqual(pkg.dependencies, {
-      "@ipab/app-protocol": "0.1.0-rc.0",
+      "@ipab/app-protocol": "0.1.0",
     });
     for (const field of [
       "optionalDependencies",

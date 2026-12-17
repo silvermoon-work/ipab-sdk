@@ -5,6 +5,15 @@
   "description": "Local browser bridge for trusted Node IPAB applications.",
   "type": "module",
   "license": "MIT",
+  "keywords": [
+    "ipab",
+    "sdk",
+    "web-app",
+    "browser",
+    "local-server",
+    "sandbox",
+    "iframe"
+  ],
   "files": [
     "dist",
     "src"

@@ -798,4 +798,137 @@ describe("local server", { tags: ["release-e2e"] }, () => {
       (await fetch(new URL("resources/bundle/a%5cb", app.url))).status,
     ).toBe(400);
   });
+
+  it("blocks raw and encoded /frame/ traversal and malformed percent-encoding without reading outside frontendRoot", async () => {
+    const app = await start();
+    const rawGet = (
+      rawPath: string,
+      headers: Record<string, string> = {},
+    ): Promise<number> => {
+      const target = new URL(app.url);
+      return new Promise((resolve, reject) => {
+        const req = httpRequest(
+          {
+            hostname: target.hostname,
+            port: Number(target.port),
+            path: rawPath,
+            method: "GET",
+            headers,
+          },
+          (res) => {
+            res.resume();
+            res.once("end", () => {
+              resolve(res.statusCode ?? 0);
+            });
+          },
+        );
+        req.once("error", reject);
+        req.end();
+      });
+    };
+
+    for (const badPath of [
+      "/frame/%2e%2e/secret.js",
+      "/frame/..%2fsecret.js",
+      "/frame/../secret.js",
+      "/frame/%E0%A4%A",
+    ]) {
+      expect(await rawGet(badPath)).toBe(400);
+    }
+    expect(app.paths).toEqual([]);
+  });
+
+  it("enforces /resources/* traversal, encoding, origin, and readResource header/error bounds", async () => {
+    const seenPaths: string[] = [];
+    const app = await start({
+      readResource(path) {
+        seenPaths.push(path);
+        if (path === "bad-content-type") {
+          return Promise.resolve({
+            contentType: "text/plain\r\nX-Injected: 1",
+            body: "oops",
+          });
+        }
+        if (path === "empty-content-type") {
+          return Promise.resolve({
+            contentType: "",
+            body: "oops",
+          });
+        }
+        if (path === "bad-cache-control") {
+          return Promise.resolve({
+            contentType: "text/plain",
+            cacheControl: "no-store\r\nX-Injected: 1",
+            body: "oops",
+          });
+        }
+        if (path === "throws") {
+          return Promise.reject(new Error("readResource boom"));
+        }
+        if (path === "bytes.bin") {
+          return Promise.resolve({
+            contentType: "application/octet-stream",
+            body: new Uint8Array([1, 2, 3, 4]),
+            contentLength: 4,
+          });
+        }
+        return Promise.resolve(null);
+      },
+    });
+
+    const rawGet = (
+      rawPath: string,
+      headers: Record<string, string> = {},
+    ): Promise<number> => {
+      const target = new URL(app.url);
+      return new Promise((resolve, reject) => {
+        const req = httpRequest(
+          {
+            hostname: target.hostname,
+            port: Number(target.port),
+            path: rawPath,
+            method: "GET",
+            headers,
+          },
+          (res) => {
+            res.resume();
+            res.once("end", () => {
+              resolve(res.statusCode ?? 0);
+            });
+          },
+        );
+        req.once("error", reject);
+        req.end();
+      });
+    };
+
+    for (const badResourcePath of [
+      "/resources/",
+      "/resources/%2e%2e/secret",
+      "/resources/..%2fsecret",
+      "/resources/../1234567890secret",
+      "/resources/%2e%2e/1234567890secret",
+      "/resources/%E0%A4%A",
+      "/resources/a/%00/b",
+      "/resources/a//b",
+    ]) {
+      expect(await rawGet(badResourcePath)).toBe(400);
+    }
+    expect(
+      await rawGet("/resources/bytes.bin", { Origin: "https://evil.example" }),
+    ).toBe(403);
+    expect(seenPaths).toEqual([]);
+
+    expect(await rawGet("/resources/bad-content-type")).toBe(400);
+    expect(await rawGet("/resources/empty-content-type")).toBe(400);
+    expect(await rawGet("/resources/bad-cache-control")).toBe(400);
+    expect(await rawGet("/resources/throws")).toBe(400);
+
+    const binary = await fetch(new URL("resources/bytes.bin", app.url));
+    expect(binary.status).toBe(200);
+    expect(binary.headers.get("content-length")).toBe("4");
+    expect(new Uint8Array(await binary.arrayBuffer())).toEqual(
+      new Uint8Array([1, 2, 3, 4]),
+    );
+  });
 });

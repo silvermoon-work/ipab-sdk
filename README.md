@@ -7,13 +7,14 @@ dependencies.
 
 ## Packages
 
-| Package                                                   | Description                                                                                                      |
-| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| [`@ipab/app-sdk`](./packages/app-sdk)                     | Layer 0 thin app runtime and compatible reexports of the canonical app protocol.                                 |
-| [`@ipab/bundle-preview-ui`](./packages/bundle-preview-ui) | Framework-agnostic Web Component and React wrapper for rendering IPAB Bundle preview snapshots.                  |
-| [`@ipab/mcp-apps-sdk`](./packages/mcp-apps-sdk)           | Layer 1 zero-port MCP Apps SDK and pure browser view client for IPAB applications.                               |
-| [`@ipab/open-sdk`](./packages/open-sdk)                   | Layer 2 IPAB Open document domain framework (Viewer & Editor) built on `@ipab/app-sdk` and `@ipab/mcp-apps-sdk`. |
-| [`@ipab/web-app-sdk`](./packages/web-app-sdk)             | Local browser bridge for trusted Node IPAB applications.                                                         |
+| Package                                                   | Description                                                                                                                  |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| [`@ipab/app-sdk`](./packages/app-sdk)                     | Layer 0 thin app runtime and compatible reexports of the canonical app protocol.                                             |
+| [`@ipab/bundle-preview-ui`](./packages/bundle-preview-ui) | Framework-agnostic Web Component and React wrapper for rendering IPAB Bundle preview snapshots.                              |
+| [`@ipab/mcp-apps-sdk`](./packages/mcp-apps-sdk)           | Layer 1 zero-port MCP Apps SDK and pure browser view client for IPAB applications.                                           |
+| [`@ipab/open-sdk`](./packages/open-sdk)                   | Layer 2 IPAB Open document domain framework (Viewer & Editor) built on `@ipab/app-sdk` and `@ipab/mcp-apps-sdk`.             |
+| [`@ipab/viewer-sdk`](./packages/viewer-sdk)               | Layer 2 IPAB Viewer SDK for read-only human viewing, structured selection/feedback, and Agent-driven editing with live sync. |
+| [`@ipab/web-app-sdk`](./packages/web-app-sdk)             | Local browser bridge for trusted Node IPAB applications.                                                                     |
 
 ## Dependency boundary
 

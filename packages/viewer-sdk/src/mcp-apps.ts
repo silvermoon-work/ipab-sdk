@@ -1,0 +1,358 @@
+import type { IpabAppContext } from "@ipab/app-sdk";
+import {
+  createAppAssetReader as createLayer1AppAssetReader,
+  createMcpAppServer as createLayer1McpAppServer,
+  DEFAULT_MCP_APP_ASSET_ROOT,
+  hasMcpAppsUiCapability,
+  IPAB_MCP_CHANNEL_NAME,
+  MAX_MCP_APP_ASSET_BYTES,
+  MCP_APPS_EXTENSION_ID,
+  MCP_APPS_MIME_TYPE,
+  MCP_APPS_PROTOCOL_VERSION,
+  normalizeAssetRoot,
+  normalizeCsp,
+  type CreateMcpAppServerOptions,
+  type McpAppCsp,
+  type McpAppDefinition as Layer1McpAppDefinition,
+  type McpAppPermissions,
+  type McpAppToolBinding as Layer1McpAppToolBinding,
+  type McpAppToolResult,
+  type McpAppViewDefinition as Layer1McpAppViewDefinition,
+  type McpAppViewRenderContext,
+  type McpAppVisibility,
+  type NormalizedMcpAppCsp,
+  type ReadAppAsset,
+} from "@ipab/mcp-apps-sdk";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import type { SchemaParser, ViewerDefinition } from "./declarations.js";
+import type { ViewerSession } from "./session.js";
+
+export {
+  DEFAULT_MCP_APP_ASSET_ROOT,
+  hasMcpAppsUiCapability,
+  IPAB_MCP_CHANNEL_NAME,
+  MAX_MCP_APP_ASSET_BYTES,
+  MCP_APPS_EXTENSION_ID,
+  MCP_APPS_MIME_TYPE,
+  MCP_APPS_PROTOCOL_VERSION,
+  normalizeAssetRoot,
+  normalizeCsp,
+  type CreateMcpAppServerOptions,
+  type McpAppCsp,
+  type McpAppPermissions,
+  type McpAppToolResult,
+  type McpAppViewRenderContext,
+  type McpAppVisibility,
+  type NormalizedMcpAppCsp,
+  type ReadAppAsset,
+};
+
+const emptyInputSchema = z.object({}).strict();
+const saveInputSchema = z
+  .object({
+    expectCid: z.string().min(1).optional(),
+  })
+  .strict();
+const loadBundleInputSchema = z
+  .object({
+    bundleCid: z.string().min(1),
+  })
+  .strict();
+
+function toToolInputSchema(parser: SchemaParser<unknown>): z.ZodType {
+  const schema = parser instanceof z.ZodType ? parser : z.looseObject({});
+  // Advertise the author schema, but preserve raw arguments until the session
+  // checks its budget and parses them. SDK-side parsing could strip fields first.
+  return z.looseObject({}).meta(z.toJSONSchema(schema, { io: "input" }));
+}
+
+function formatErrorResult(error: unknown): McpAppToolResult {
+  const message =
+    error instanceof Error && error.name !== "ZodError"
+      ? error.message.slice(0, 2048)
+      : "Tool input or execution validation failed";
+  return {
+    isError: true,
+    content: [{ type: "text", text: message }],
+  };
+}
+
+export type CreateViewerMcpServerOptions = CreateMcpAppServerOptions;
+
+export function createAppAssetReader(
+  context: Pick<IpabAppContext, "appCid" | "get">,
+  options?: { readonly maxBytes?: number },
+): ReadAppAsset {
+  return createLayer1AppAssetReader(context as IpabAppContext, options);
+}
+
+/**
+ * Builds the MCP Server for a ViewerDefinition and ViewerSession:
+ * - Registers declared `views` as `ui://` resources backed by `readAppAsset(view.entry)`
+ * - Registers `queries` as read-only tools (`readOnlyHint: true`, `visibility: ["model", "app"]`)
+ * - Registers `operators` (`visibility: ["model"]` ONLY) when `!session.readOnly`
+ * - Registers `save` (`visibility: ["model"]` ONLY) when `!session.readOnly`
+ * - Registers `load_bundle` (`visibility: ["model"]` ONLY) for in-place live sync
+ * - Registers `session_state`, `close`, and `session_suspend` (`visibility: ["app"]`)
+ * - Registers `restore_draft` / `discard_draft` (`visibility: ["model"]` ONLY) when `session.pendingDraft !== null`
+ */
+export function createViewerMcpServer<Model>(
+  viewer: ViewerDefinition<Model>,
+  session: ViewerSession<Model>,
+  options: CreateViewerMcpServerOptions = {},
+): McpServer {
+  const views: Layer1McpAppViewDefinition[] = (viewer.views ?? []).map(
+    (view) => ({
+      resourceUri: view.resourceUri,
+      name: view.name,
+      assetEntry: view.entry,
+      ...(view.assetRoot !== undefined ? { assetRoot: view.assetRoot } : {}),
+      ...(view.description !== undefined
+        ? { description: view.description }
+        : {}),
+      prefersBorder: true,
+    }),
+  );
+
+  const tools: Layer1McpAppToolBinding[] = [];
+
+  for (const [name, queryDef] of Object.entries(viewer.queries ?? {})) {
+    tools.push({
+      name,
+      description: queryDef.description,
+      inputSchema: toToolInputSchema(queryDef.input),
+      visibility: ["model", "app"],
+      annotations: { readOnlyHint: true },
+      ...(queryDef.viewUri !== undefined ? { viewUri: queryDef.viewUri } : {}),
+      handler: async (input, context) => {
+        try {
+          return await session.query(name, input, context.signal);
+        } catch (error) {
+          return formatErrorResult(error);
+        }
+      },
+    });
+  }
+
+  if (!session.readOnly) {
+    for (const [name, operatorDef] of Object.entries(viewer.operators ?? {})) {
+      tools.push({
+        name,
+        description: operatorDef.description,
+        inputSchema: toToolInputSchema(operatorDef.input),
+        visibility: ["model"],
+        handler: async (input, context) => {
+          try {
+            const outcome = await session.apply(name, input, context.signal);
+            return outcome.result;
+          } catch (error) {
+            return formatErrorResult(error);
+          }
+        },
+      });
+    }
+
+    tools.push({
+      name: "save",
+      description:
+        "Confirm current edits as an immutable Checkpoint Bundle CID (and atomically CAS-write to the bound Swarm target URI when writable).",
+      inputSchema: saveInputSchema,
+      visibility: ["model"],
+      handler: async (input, context) => {
+        try {
+          const parsed = saveInputSchema.parse(input);
+          const result = await session.save({
+            ...(parsed.expectCid !== undefined
+              ? { expectCid: parsed.expectCid }
+              : {}),
+            ...(context.signal ? { signal: context.signal } : {}),
+          });
+          const payload: Record<string, unknown> = { ...result };
+          const text =
+            result.status === "saved"
+              ? result.uri
+                ? `Saved to ${result.uri} at revision ${String(result.revision)}: ${result.bundleCid}`
+                : `Checkpoint saved at revision ${String(result.revision)}: ${result.bundleCid}`
+              : result.status === "unchanged"
+                ? `No changes to save at revision ${String(result.revision)}: ${result.bundleCid}`
+                : `Conflict saving to ${result.uri} (baseCid=${result.baseCid}, remoteCid=${result.remoteCid ?? "null"}, localCid=${result.localCid})`;
+          return {
+            isError: false,
+            content: [{ type: "text", text }],
+            structuredContent: payload,
+          };
+        } catch (error) {
+          return formatErrorResult(error);
+        }
+      },
+    });
+  }
+
+  tools.push({
+    name: "load_bundle",
+    description:
+      "Load a new Bundle CID into the active viewer session in place, updating the model and refreshing open Views without reopening.",
+    inputSchema: loadBundleInputSchema,
+    visibility: ["model"],
+    handler: async (input, context) => {
+      try {
+        const parsed = loadBundleInputSchema.parse(input);
+        const next = await session.loadBundle(
+          parsed.bundleCid,
+          context.signal ? { signal: context.signal } : {},
+        );
+        const payload: Record<string, unknown> = {
+          model: next.model,
+          meta: next.meta,
+        };
+        return {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: `Loaded bundle ${next.meta.bundle.cid} at revision ${String(next.meta.revision)}`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (error) {
+        return formatErrorResult(error);
+      }
+    },
+  });
+
+  tools.push({
+    name: "session_state",
+    description:
+      "Read the current IPAB Viewer session model and session metadata.",
+    inputSchema: emptyInputSchema,
+    visibility: ["app"],
+    annotations: { readOnlyHint: true },
+    handler: () => {
+      const current = session.state();
+      const payload: Record<string, unknown> = {
+        model: current.model,
+        meta: current.meta,
+      };
+      return {
+        content: [{ type: "text", text: JSON.stringify(payload) }],
+        structuredContent: payload,
+      };
+    },
+  });
+
+  tools.push({
+    name: "close",
+    description:
+      "Gracefully close the viewer session and submit the last confirmed Checkpoint CID (or inputCid if never saved).",
+    inputSchema: emptyInputSchema,
+    visibility: ["app"],
+    handler: async (_input, context) => {
+      try {
+        const outcome = await session.close(
+          context.signal ? { signal: context.signal } : {},
+        );
+        const payload: Record<string, unknown> = { ...outcome };
+        const text =
+          outcome.status === "closed"
+            ? `Session closed at revision ${String(outcome.revision)}: ${outcome.bundleCid}`
+            : `Session ended with status: ${outcome.status}`;
+        return {
+          content: [{ type: "text", text }],
+          structuredContent: payload,
+        };
+      } catch (error) {
+        return formatErrorResult(error);
+      }
+    },
+  });
+
+  tools.push({
+    name: "session_suspend",
+    description:
+      "Internal host suspend hook: preserve dirty edits as a local draft if supported, then submit confirmedCid and close.",
+    inputSchema: emptyInputSchema,
+    visibility: ["app"],
+    handler: async (_input, context) => {
+      try {
+        const outcome = await session.suspendAndClose(
+          context.signal ? { signal: context.signal } : {},
+        );
+        const payload: Record<string, unknown> = { ...outcome };
+        const text =
+          outcome.status === "closed"
+            ? `Session suspended and closed at revision ${String(outcome.revision)}: ${outcome.bundleCid}`
+            : `Session ended with status: ${outcome.status}`;
+        return {
+          content: [{ type: "text", text }],
+          structuredContent: payload,
+        };
+      } catch (error) {
+        return formatErrorResult(error);
+      }
+    },
+  });
+
+  if (session.pendingDraft !== null) {
+    if (!session.readOnly) {
+      tools.push({
+        name: "restore_draft",
+        description:
+          "Restore the pending local draft into memory without advancing confirmedCid.",
+        inputSchema: emptyInputSchema,
+        visibility: ["model"],
+        handler: async (_input, context) => {
+          try {
+            const restored = await session.restoreDraft(
+              context.signal ? { signal: context.signal } : {},
+            );
+            const payload: Record<string, unknown> = {
+              model: restored.model,
+              meta: restored.meta,
+            };
+            return {
+              content: [{ type: "text", text: JSON.stringify(payload) }],
+              structuredContent: payload,
+            };
+          } catch (error) {
+            return formatErrorResult(error);
+          }
+        },
+      });
+    }
+
+    tools.push({
+      name: "discard_draft",
+      description: "Discard the pending local draft for this session.",
+      inputSchema: emptyInputSchema,
+      visibility: ["model"],
+      handler: async (_input, context) => {
+        try {
+          const next = await session.discardDraft(
+            context.signal ? { signal: context.signal } : {},
+          );
+          const payload: Record<string, unknown> = {
+            model: next.model,
+            meta: next.meta,
+          };
+          return {
+            content: [{ type: "text", text: JSON.stringify(payload) }],
+            structuredContent: payload,
+          };
+        } catch (error) {
+          return formatErrorResult(error);
+        }
+      },
+    });
+  }
+
+  const layer1Definition: Layer1McpAppDefinition = {
+    serverInfo: { name: viewer.name, version: viewer.version },
+    ...(viewer.assetRoot !== undefined ? { assetRoot: viewer.assetRoot } : {}),
+    views,
+    tools,
+  };
+
+  return createLayer1McpAppServer(layer1Definition, options);
+}

@@ -10,6 +10,7 @@ assert.deepEqual([...names].sort(), [
   "@ipab/bundle-preview-ui",
   "@ipab/mcp-apps-sdk",
   "@ipab/open-sdk",
+  "@ipab/viewer-sdk",
   "@ipab/web-app-sdk",
 ]);
 for (const name of names) {

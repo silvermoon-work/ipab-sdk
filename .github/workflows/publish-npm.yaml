@@ -6,6 +6,7 @@ on:
       - "@ipab/bundle-preview-ui@*"
       - "@ipab/mcp-apps-sdk@*"
       - "@ipab/open-sdk@*"
+      - "@ipab/viewer-sdk@*"
       - "@ipab/web-app-sdk@*"
   workflow_dispatch:
     inputs:
@@ -18,6 +19,7 @@ on:
           - "@ipab/bundle-preview-ui"
           - "@ipab/mcp-apps-sdk"
           - "@ipab/open-sdk"
+          - "@ipab/viewer-sdk"
           - "@ipab/web-app-sdk"
       version:
         description: Exact version matching package.json

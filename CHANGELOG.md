@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Added standalone `@ipab/viewer-sdk` (`packages/viewer-sdk`) with unified Node
+  (`defineViewer`, `runViewer`, `createViewerSession`, `createViewerMcpServer`,
+  Agent-only editing/save/draft/in-place `load_bundle` live sync) and
+  pure-browser (`/view`: `bootViewer`, `subscribeViewerSessionUpdates`, and
+  dual-strategy `mountViewerSelection` with Shadow DOM glyph icon buttons, i18n
+  labels, multi-select per-item comments, and send-and-clear feedback).
+
 ## [0.1.0] - 2026-12-17
 
 ### Changed

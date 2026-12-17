@@ -25,7 +25,11 @@ export interface ViewerSelectionRuntime {
       readonly citations?: ViewerCitationsDirective | null;
     };
   };
+  readonly hostContext?: { readonly theme?: string };
   subscribe?(listener: (state: unknown) => void): () => void;
+  subscribeHostContext?(
+    listener: (context: { readonly theme?: string }) => void,
+  ): () => void;
   scheduleModelContext(
     params: McpAppModelContextParams | null,
     options?: { readonly debounceMs?: number },
@@ -68,6 +72,14 @@ export interface ViewerDomSelectionStrategy {
    * been removed from the underlying document.
    */
   readonly isTargetValid?: (locator: string) => boolean;
+  /**
+   * Optional predicate controlling whether a matched DOM target's highlight
+   * box and `[N]` badge should be rendered on the current page/view.
+   * Returning `false` hides the overlay highlight without removing the
+   * citation from the list. Call `controller.syncDom()` after page/tab
+   * switches to refresh overlays.
+   */
+  readonly isTargetVisible?: (locator: string, element: Element) => boolean;
 }
 
 export interface ViewerCustomSelectionStrategy {
@@ -86,6 +98,8 @@ export type ViewerSelectionStrategy =
 export type ViewerSelectionPosition =
   "bottom-right" | "bottom-left" | "top-right" | "top-left";
 
+export type ViewerSelectionTheme = "auto" | "light" | "dark";
+
 /** Custom z-index layers for the Shadow DOM selection UI (`overlay` for highlight boxes & `[N]` badges; `dock` for the floating FAB & Citations panel). */
 export interface ViewerSelectionZIndex {
   /** Z-index for the highlight boxes and `[N]` ref badges overlay (defaults to `2147483646`). */
@@ -100,6 +114,15 @@ export interface MountViewerSelectionOptions {
   readonly document?: Document;
   readonly window?: Window;
   readonly position?: ViewerSelectionPosition;
+  /**
+   * Color theme for the Citations UI (defaults to `"auto"`).
+   * - `"auto"`: follows `runtime.hostContext?.theme` (when `"light"` or `"dark"`,
+   *   including live updates via `runtime.subscribeHostContext`), falling back
+   *   to `@media (prefers-color-scheme: dark)` when no explicit host theme is supplied.
+   * - `"light"` / `"dark"`: forces the Citations UI to light or dark theme
+   *   regardless of host or OS preference.
+   */
+  readonly theme?: ViewerSelectionTheme;
   /** Whether users can drag the floating Citations button or panel header to reposition it within the viewport (defaults to `true`). */
   readonly draggable?: boolean;
   readonly zIndex?: ViewerSelectionZIndex;
@@ -114,6 +137,7 @@ export interface ViewerSelectionController {
   getSnapshot(): ViewerSelectionSnapshot;
   setPicking(active: boolean): void;
   setExpanded(expanded: boolean): void;
+  setTheme(theme: ViewerSelectionTheme): void;
   toggleTarget(target: ViewerSelectionTarget): boolean;
   addTarget(target: ViewerSelectionTarget): void;
   removeTarget(locator: string): void;
@@ -125,7 +149,6 @@ export interface ViewerSelectionController {
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const COPIED_FEEDBACK_MS = 1200;
 const DRAG_THRESHOLD_PX = 5;
 const DOCK_VIEWPORT_MARGIN_PX = 8;
 
@@ -155,10 +178,6 @@ const ICONS = {
   },
   close: {
     paths: ["M4 4l8 8M12 4l-8 8"],
-  },
-  locate: {
-    circles: [{ cx: "8", cy: "8", r: "3.5" }],
-    paths: ["M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2"],
   },
   arrowUp: {
     paths: ["M8 12.5V3.5", "M4.5 7L8 3.5 11.5 7"],
@@ -209,6 +228,21 @@ function createStyles(
           ? "top: 16px; left: 16px; align-items: flex-start; flex-direction: column-reverse;"
           : "bottom: 16px; right: 16px; align-items: flex-end;";
 
+  const darkVars = `
+  --ipab-sel-bg: #18181b;
+  --ipab-sel-surface: #27272a;
+  --ipab-sel-fg: #f4f4f5;
+  --ipab-sel-muted: #a1a1aa;
+  --ipab-sel-border: rgba(255, 255, 255, 0.22);
+  --ipab-sel-accent: #3b82f6;
+  --ipab-sel-accent-soft: rgba(59, 130, 246, 0.22);
+  --ipab-sel-accent-fg: #ffffff;
+  --ipab-sel-danger: #f87171;
+  --ipab-sel-danger-bg: rgba(248, 113, 113, 0.14);
+  --ipab-sel-shadow: 0 14px 36px rgba(0, 0, 0, 0.55), 0 4px 12px rgba(0, 0, 0, 0.4);
+  --ipab-sel-float-shadow: 0 16px 40px rgba(0, 0, 0, 0.65), 0 6px 16px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.12);
+  --ipab-sel-float-shadow-hover: 0 20px 48px rgba(0, 0, 0, 0.72), 0 8px 20px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(59, 130, 246, 0.45);`;
+
   return `
 :host {
   all: initial;
@@ -216,32 +250,26 @@ function createStyles(
   --ipab-sel-surface: #f5f6f8;
   --ipab-sel-fg: #18181b;
   --ipab-sel-muted: #64748b;
-  --ipab-sel-border: rgba(15, 23, 42, 0.14);
+  --ipab-sel-border: rgba(15, 23, 42, 0.18);
   --ipab-sel-accent: #2563eb;
   --ipab-sel-accent-soft: rgba(37, 99, 235, 0.14);
   --ipab-sel-accent-fg: #ffffff;
   --ipab-sel-danger: #dc2626;
   --ipab-sel-danger-bg: rgba(220, 38, 38, 0.1);
-  --ipab-sel-shadow: 0 10px 28px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.08);
+  --ipab-sel-shadow: 0 12px 30px rgba(15, 23, 42, 0.2), 0 3px 10px rgba(15, 23, 42, 0.12);
+  --ipab-sel-float-shadow: 0 14px 36px rgba(15, 23, 42, 0.24), 0 4px 12px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(15, 23, 42, 0.06);
+  --ipab-sel-float-shadow-hover: 0 18px 42px rgba(15, 23, 42, 0.28), 0 6px 16px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(37, 99, 235, 0.28);
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color: var(--ipab-sel-fg);
 }
+:host([data-theme="dark"]) {${darkVars}
+}
 @media (prefers-color-scheme: dark) {
-  :host {
-    --ipab-sel-bg: #18181b;
-    --ipab-sel-surface: #27272a;
-    --ipab-sel-fg: #f4f4f5;
-    --ipab-sel-muted: #a1a1aa;
-    --ipab-sel-border: rgba(255, 255, 255, 0.14);
-    --ipab-sel-accent: #3b82f6;
-    --ipab-sel-accent-soft: rgba(59, 130, 246, 0.22);
-    --ipab-sel-accent-fg: #ffffff;
-    --ipab-sel-danger: #f87171;
-    --ipab-sel-danger-bg: rgba(248, 113, 113, 0.14);
-    --ipab-sel-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
+  :host(:not([data-theme="light"])) {${darkVars}
   }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 .overlay {
   position: fixed;
   inset: 0;
@@ -333,6 +361,13 @@ function createStyles(
 .dock[data-dragging="true"] .header {
   cursor: grabbing;
 }
+.dock[data-dragging="true"] .fab,
+.dock[data-dragging="true"] .panel {
+  box-shadow: var(--ipab-sel-float-shadow-hover);
+}
+.dock[data-dragging="true"] .fab {
+  transform: scale(1.03);
+}
 .fab {
   position: relative;
   display: inline-flex;
@@ -346,16 +381,20 @@ function createStyles(
   border-radius: 999px;
   background: var(--ipab-sel-bg);
   color: var(--ipab-sel-fg);
-  box-shadow: var(--ipab-sel-shadow);
+  box-shadow: var(--ipab-sel-float-shadow);
   cursor: pointer;
   transition: transform 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
 }
-.fab:hover { border-color: var(--ipab-sel-accent); }
+.fab:hover {
+  border-color: var(--ipab-sel-accent);
+  transform: translateY(-1px);
+  box-shadow: var(--ipab-sel-float-shadow-hover);
+}
 .fab[data-picking="true"] {
   background: var(--ipab-sel-accent);
   color: var(--ipab-sel-accent-fg);
   border-color: var(--ipab-sel-accent);
-  box-shadow: 0 0 0 4px var(--ipab-sel-accent-soft), var(--ipab-sel-shadow);
+  box-shadow: 0 0 0 4px var(--ipab-sel-accent-soft), var(--ipab-sel-float-shadow);
 }
 .badge {
   display: inline-flex;
@@ -384,10 +423,10 @@ function createStyles(
   border-radius: 12px;
   background: var(--ipab-sel-bg);
   color: var(--ipab-sel-fg);
-  box-shadow: var(--ipab-sel-shadow);
+  box-shadow: var(--ipab-sel-float-shadow);
   overflow: hidden;
+  transition: box-shadow 120ms ease;
 }
-.panel[hidden] { display: none; }
 .header {
   display: flex;
   align-items: center;
@@ -462,7 +501,7 @@ function createStyles(
   border-color: var(--ipab-sel-accent);
   background: var(--ipab-sel-accent-soft);
 }
-.item-copy {
+.item-focus {
   flex: 1 1 auto;
   min-width: 0;
   display: inline-flex;
@@ -476,7 +515,7 @@ function createStyles(
   text-align: left;
   cursor: pointer;
 }
-.item-copy:hover .item-label {
+.item-focus:hover .item-label {
   color: var(--ipab-sel-accent);
 }
 .ref-badge {
@@ -510,16 +549,6 @@ function createStyles(
   font-size: 10px;
   font-weight: 600;
 }
-.copied-pill {
-  flex: 0 0 auto;
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: var(--ipab-sel-accent);
-  color: var(--ipab-sel-accent-fg);
-  font-size: 10px;
-  font-weight: 600;
-}
-.copied-pill[hidden] { display: none; }
 .hint {
   padding: 6px 10px;
   border-top: 1px solid var(--ipab-sel-border);
@@ -528,8 +557,12 @@ function createStyles(
   font-size: 11px;
   line-height: 1.35;
 }
-.hint[hidden] { display: none; }
 `;
+}
+
+function normalizeTheme(value: unknown): "light" | "dark" | null {
+  if (value === "dark" || value === "light") return value;
+  return null;
 }
 
 function readRevision(state: unknown): number | null {
@@ -755,6 +788,10 @@ export function mountViewerSelection(
   let picking = false;
   let expanded = false;
   let disposed = false;
+  let themeOption: ViewerSelectionTheme = options.theme ?? "auto";
+  let hostTheme: "light" | "dark" | null = normalizeTheme(
+    runtime.hostContext?.theme,
+  );
   let nextRef = 1;
   let lastDirectiveSeq = 0;
   let revision: number | null = readRevision(runtime.current);
@@ -766,12 +803,21 @@ export function mountViewerSelection(
   let pulseElement: Element | null = null;
   let pulseLocator: string | null = null;
   let pulseTimer: ReturnType<typeof setTimeout> | undefined;
-  const copiedTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   // Build Shadow DOM host and UI shell
   const hostEl = doc.createElement("div");
   hostEl.setAttribute("data-ipab-selection-host", "");
   const shadow = hostEl.attachShadow({ mode: "open" });
+
+  function applyTheme(): void {
+    const resolved = themeOption === "auto" ? hostTheme : themeOption;
+    if (resolved) {
+      hostEl.setAttribute("data-theme", resolved);
+    } else {
+      hostEl.removeAttribute("data-theme");
+    }
+  }
+  applyTheme();
 
   const styleEl = doc.createElement("style");
   styleEl.textContent = createStyles(position, options.zIndex);
@@ -861,11 +907,10 @@ export function mountViewerSelection(
     string,
     {
       readonly row: HTMLDivElement;
-      readonly copyBtn: HTMLButtonElement;
+      readonly focusBtn: HTMLButtonElement;
       readonly refBadgeEl: HTMLSpanElement;
       readonly labelEl: HTMLSpanElement;
       readonly kindEl: HTMLSpanElement;
-      readonly copiedEl: HTMLSpanElement;
     }
   >();
 
@@ -903,36 +948,6 @@ export function mountViewerSelection(
     strategy.onSelectionsChange?.(items.map(cloneSelectionItem));
   }
 
-  function clearCopiedTimer(locator: string): void {
-    const timer = copiedTimers.get(locator);
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      copiedTimers.delete(locator);
-    }
-  }
-
-  function showCopiedFeedback(item: ViewerSelectionItem): void {
-    const entry = itemRows.get(item.locator);
-    if (!entry) return;
-    clearCopiedTimer(item.locator);
-    entry.copyBtn.setAttribute("data-copied", "true");
-    entry.copyBtn.title = labels.copiedReference;
-    entry.copiedEl.hidden = false;
-    const timer = setTimeout(() => {
-      copiedTimers.delete(item.locator);
-      if (disposed) return;
-      const currentEntry = itemRows.get(item.locator);
-      if (!currentEntry) return;
-      const currentItem = items.find((i) => i.locator === item.locator);
-      currentEntry.copyBtn.removeAttribute("data-copied");
-      currentEntry.copyBtn.title = currentItem
-        ? `${labels.copyReference} ${formatCitationTag(currentItem.ref)}`
-        : labels.copyReference;
-      currentEntry.copiedEl.hidden = true;
-    }, COPIED_FEEDBACK_MS);
-    copiedTimers.set(item.locator, timer);
-  }
-
   async function copyReference(
     locatorOrRef: string | number,
   ): Promise<boolean> {
@@ -961,9 +976,6 @@ export function mountViewerSelection(
       return false;
     }
 
-    if (!disposed) {
-      showCopiedFeedback(item);
-    }
     return true;
   }
 
@@ -1093,6 +1105,47 @@ export function mountViewerSelection(
     overlayEl.appendChild(box);
   }
 
+  function isElementVisiblyRendered(element: Element): boolean {
+    const getStyle = win ? win.getComputedStyle.bind(win) : undefined;
+    let current: Element | null = element;
+    while (current !== null) {
+      if (
+        current.hasAttribute("hidden") ||
+        current.hasAttribute("inert") ||
+        current.getAttribute("aria-hidden") === "true"
+      ) {
+        return false;
+      }
+      if (getStyle) {
+        const style = getStyle(current);
+        if (
+          style.display === "none" ||
+          style.visibility === "hidden" ||
+          style.visibility === "collapse" ||
+          style.opacity === "0"
+        ) {
+          return false;
+        }
+      }
+      current = current.parentElement;
+    }
+    return true;
+  }
+
+  function shouldRenderTargetOverlay(
+    locator: string,
+    element: Element,
+  ): boolean {
+    if (
+      strategy.type === "dom" &&
+      strategy.isTargetVisible &&
+      !strategy.isTargetVisible(locator, element)
+    ) {
+      return false;
+    }
+    return isElementVisiblyRendered(element);
+  }
+
   function renderOverlay(): void {
     overlayEl.textContent = "";
     if (disposed || strategy.type !== "dom") return;
@@ -1102,6 +1155,9 @@ export function mountViewerSelection(
       for (const item of items) {
         const entry = domMap.get(item.locator);
         if (entry) {
+          if (!shouldRenderTargetOverlay(item.locator, entry.element)) {
+            continue;
+          }
           const bounds = computeVisibleClipRect(entry.element);
           const targetRect = resolveTargetRect(
             entry.element.getBoundingClientRect(),
@@ -1121,24 +1177,32 @@ export function mountViewerSelection(
     }
 
     if (pulseElement && isWithinRoot(pulseElement)) {
-      const bounds = computeVisibleClipRect(pulseElement);
-      const matchedItem =
-        pulseLocator !== null
-          ? items.find((item) => item.locator === pulseLocator)
-          : undefined;
-      const pulseRect = resolveTargetRect(
-        pulseElement.getBoundingClientRect(),
-        matchedItem?.region,
-      );
-      const clipped = clipRectToBounds(pulseRect, bounds);
-      if (clipped) {
-        appendRectBox(clipped, "box-pulse");
+      if (
+        pulseLocator === null ||
+        shouldRenderTargetOverlay(pulseLocator, pulseElement)
+      ) {
+        const bounds = computeVisibleClipRect(pulseElement);
+        const matchedItem =
+          pulseLocator !== null
+            ? items.find((item) => item.locator === pulseLocator)
+            : undefined;
+        const pulseRect = resolveTargetRect(
+          pulseElement.getBoundingClientRect(),
+          matchedItem?.region,
+        );
+        const clipped = clipRectToBounds(pulseRect, bounds);
+        if (clipped) {
+          appendRectBox(clipped, "box-pulse");
+        }
       }
     }
 
     if (picking && hoveredElement && isWithinRoot(hoveredElement)) {
       const hoveredTarget = extractDomSelectionTarget(hoveredElement);
-      if (hoveredTarget) {
+      if (
+        hoveredTarget &&
+        shouldRenderTargetOverlay(hoveredTarget.locator, hoveredElement)
+      ) {
         const bounds = computeVisibleClipRect(hoveredElement);
         const clipped = clipRectToBounds(
           hoveredElement.getBoundingClientRect(),
@@ -1200,25 +1264,25 @@ export function mountViewerSelection(
     row.setAttribute("data-ref", String(item.ref));
     row.setAttribute("data-focused", String(item.locator === focusedLocator));
 
-    const copyBtn = doc.createElement("button");
-    copyBtn.type = "button";
-    copyBtn.className = "item-copy";
-    copyBtn.setAttribute("data-action", "copy");
-    copyBtn.title = `${labels.copyReference} ${tag}`;
-    copyBtn.addEventListener("click", () => {
-      void copyReference(item.locator);
+    const focusBtn = doc.createElement("button");
+    focusBtn.type = "button";
+    focusBtn.className = "item-focus";
+    focusBtn.setAttribute("data-action", "focus");
+    focusBtn.title = `${labels.focusTarget} ${tag}`;
+    focusBtn.addEventListener("click", () => {
+      focusTarget(item.locator);
     });
-    row.appendChild(copyBtn);
+    row.appendChild(focusBtn);
 
     const refBadgeEl = doc.createElement("span");
     refBadgeEl.className = "ref-badge";
     refBadgeEl.textContent = tag;
-    copyBtn.appendChild(refBadgeEl);
+    focusBtn.appendChild(refBadgeEl);
 
     const labelEl = doc.createElement("span");
     labelEl.className = "item-label";
     labelEl.textContent = item.label;
-    copyBtn.appendChild(labelEl);
+    focusBtn.appendChild(labelEl);
 
     const kindEl = doc.createElement("span");
     kindEl.className = "kind-pill";
@@ -1227,29 +1291,11 @@ export function mountViewerSelection(
     } else {
       kindEl.hidden = true;
     }
-    copyBtn.appendChild(kindEl);
-
-    const copiedEl = doc.createElement("span");
-    copiedEl.className = "copied-pill";
-    copiedEl.textContent = labels.copiedReference;
-    copiedEl.hidden = true;
-    copyBtn.appendChild(copiedEl);
+    focusBtn.appendChild(kindEl);
 
     const rowActions = doc.createElement("div");
     rowActions.className = "actions";
     row.appendChild(rowActions);
-
-    const focusBtn = doc.createElement("button");
-    focusBtn.type = "button";
-    focusBtn.className = "icon-btn";
-    focusBtn.setAttribute("data-action", "focus");
-    focusBtn.setAttribute("aria-label", labels.focusTarget);
-    focusBtn.title = labels.focusTarget;
-    focusBtn.appendChild(createIcon(doc, ICONS.locate));
-    focusBtn.addEventListener("click", () => {
-      focusTarget(item.locator);
-    });
-    rowActions.appendChild(focusBtn);
 
     const removeBtn = doc.createElement("button");
     removeBtn.type = "button";
@@ -1263,7 +1309,7 @@ export function mountViewerSelection(
     });
     rowActions.appendChild(removeBtn);
 
-    return { row, copyBtn, refBadgeEl, labelEl, kindEl, copiedEl };
+    return { row, focusBtn, refBadgeEl, labelEl, kindEl };
   }
 
   function render(): void {
@@ -1294,7 +1340,6 @@ export function mountViewerSelection(
     const activeLocators = new Set(items.map((item) => item.locator));
     for (const [locator, entry] of itemRows) {
       if (!activeLocators.has(locator)) {
-        clearCopiedTimer(locator);
         entry.row.remove();
         itemRows.delete(locator);
       }
@@ -1321,9 +1366,7 @@ export function mountViewerSelection(
           const tag = formatCitationTag(item.ref);
           entry.refBadgeEl.textContent = tag;
           entry.labelEl.textContent = item.label;
-          if (!copiedTimers.has(item.locator)) {
-            entry.copyBtn.title = `${labels.copyReference} ${tag}`;
-          }
+          entry.focusBtn.title = `${labels.focusTarget} ${tag}`;
           if (item.kind) {
             entry.kindEl.hidden = false;
             entry.kindEl.textContent = item.kind;
@@ -1747,6 +1790,12 @@ export function mountViewerSelection(
     }
   }
 
+  function setTheme(next: ViewerSelectionTheme): void {
+    if (isDisposed()) return;
+    themeOption = next;
+    applyTheme();
+  }
+
   function addTarget(target: ViewerSelectionTarget): void {
     if (isDisposed()) return;
     const index = items.findIndex((item) => item.locator === target.locator);
@@ -2040,6 +2089,12 @@ export function mountViewerSelection(
     }
   });
 
+  const unsubscribeHostContext = runtime.subscribeHostContext?.((ctx) => {
+    if (disposed) return;
+    hostTheme = normalizeTheme(ctx.theme);
+    applyTheme();
+  });
+
   function dispose(): void {
     if (disposed) return;
     disposed = true;
@@ -2055,10 +2110,6 @@ export function mountViewerSelection(
       clearTimeout(pulseTimer);
       pulseTimer = undefined;
     }
-    for (const timer of copiedTimers.values()) {
-      clearTimeout(timer);
-    }
-    copiedTimers.clear();
     updatePickingListeners();
     if (draggable) {
       fabBtn.removeEventListener("pointerdown", onFabPointerDown);
@@ -2071,6 +2122,7 @@ export function mountViewerSelection(
       win?.removeEventListener("scroll", onViewportChange, true);
     }
     unsubscribeRuntime?.();
+    unsubscribeHostContext?.();
     itemRows.clear();
     hostEl.remove();
   }
@@ -2086,6 +2138,7 @@ export function mountViewerSelection(
     getSnapshot,
     setPicking,
     setExpanded,
+    setTheme,
     toggleTarget,
     addTarget,
     removeTarget,

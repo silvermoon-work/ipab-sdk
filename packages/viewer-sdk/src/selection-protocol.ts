@@ -67,7 +67,7 @@ export const DEFAULT_VIEWER_SELECTION_LABELS: ViewerSelectionLabels = {
   removeTarget: "Remove",
   clearAll: "Clear",
   emptyHint: "Pick elements to cite as [1], [2] in chat.",
-  usageHint: "Reference [1], [2] in chat · Click an item to copy",
+  usageHint: "Reference [1], [2] in chat · Click an item to locate",
   pickedCount: (count) => (count > 0 ? `${String(count)} cited` : "Citations"),
 };
 

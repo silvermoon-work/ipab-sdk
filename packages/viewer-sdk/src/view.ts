@@ -96,6 +96,7 @@ export {
   type ViewerSelectionPosition,
   type ViewerSelectionRuntime,
   type ViewerSelectionStrategy,
+  type ViewerSelectionTheme,
   type ViewerSelectionZIndex,
 } from "./selection.js";
 

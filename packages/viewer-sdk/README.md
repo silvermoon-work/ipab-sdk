@@ -125,10 +125,14 @@ await runViewer({ viewer });
 Use `@ipab/viewer-sdk/view` in self-contained HTML views to connect to the host,
 subscribe to live `session_state` updates (including `load_bundle` refreshes),
 and mount citation-based selection (`mountViewerSelection`) so humans can pick
-elements as `[1]`, `[2]` and reference them directly in chat. The floating
-Citations dock is draggable within the viewport by default
-(`draggable?: boolean`, default `true`) via either the floating button or the
-panel header.
+elements as `[1]`, `[2]` and reference them directly in chat. Clicking a
+Citation item in the panel locates and focuses its target (invoking
+`onFocusTarget` when provided). The floating Citations dock is draggable within
+the viewport by default (`draggable?: boolean`, default `true`) via either the
+floating button or the panel header, and automatically follows
+`runtime.hostContext.theme` (including live `subscribeHostContext` updates) when
+`theme` is `"auto"` (default), with optional `"light"` / `"dark"` override via
+`options.theme` or `selection.setTheme(...)`.
 
 ```ts
 import { bootViewer, mountViewerSelection } from "@ipab/viewer-sdk/view";
@@ -170,6 +174,11 @@ const selection = mountViewerSelection(runtime, {
     // isTargetValid to prune targets genuinely removed from the document.
     isTargetValid(locator) {
       return documentHasLocator(locator);
+    },
+    // Optional: control whether a matched DOM target's highlight box and [N]
+    // badge render on the active page/tab (call syncDom() after switching).
+    isTargetVisible(locator, element) {
+      return isElementOnActivePage(locator, element);
     },
   },
   position: "bottom-right",

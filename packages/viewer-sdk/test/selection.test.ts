@@ -304,7 +304,7 @@ describe("selection-protocol helpers", { tags: ["unit"] }, () => {
 });
 
 describe("mountViewerSelection (DOM strategy)", { tags: ["unit"] }, () => {
-  it("opens panel and enters picking on FAB click, shows [1]/[2] badges, usage hint, clipboard copy feedback, locate/remove/clear, and Escape", async () => {
+  it("opens panel and enters picking on FAB click, shows [1]/[2] badges, usage hint, item-click locate, programmatic copyReference, remove/clear, and Escape", async () => {
     vi.useFakeTimers();
     const writeText = vi.fn(() => Promise.resolve());
     stubClipboard(writeText);
@@ -337,7 +337,6 @@ describe("mountViewerSelection (DOM strategy)", { tags: ["unit"] }, () => {
       position: "bottom-left",
       labels: {
         togglePanel: "引用",
-        copiedReference: "已复制",
       },
     });
 
@@ -358,11 +357,17 @@ describe("mountViewerSelection (DOM strategy)", { tags: ["unit"] }, () => {
     const usageHint = shadow.querySelector<HTMLDivElement>(
       '[data-role="usage-hint"]',
     )!;
+    const badge = shadow.querySelector<HTMLSpanElement>(".badge")!;
+    const style = shadow.querySelector("style")!;
 
     // No composer or send button in citation-only mode
     expect(shadow.querySelector('[data-action="send"]')).toBeNull();
     expect(shadow.querySelector('[data-field="comment"]')).toBeNull();
     expect(fab.getAttribute("aria-label")).toBe("引用");
+    expect(style.textContent).toContain(
+      "[hidden] { display: none !important; }",
+    );
+    expect(badge.hidden).toBe(true);
     expect(panel.hidden).toBe(true);
     expect(usageHint.hidden).toBe(true);
 
@@ -435,6 +440,7 @@ describe("mountViewerSelection (DOM strategy)", { tags: ["unit"] }, () => {
     expect(usageHint.textContent).toBe(
       DEFAULT_VIEWER_SELECTION_LABELS.usageHint,
     );
+    expect(usageHint.textContent).toContain("Click an item to locate");
 
     // Overlay badges and row badges display [1], [2]
     const overlayBadges = [...shadow.querySelectorAll(".box-ref-badge")].map(
@@ -446,40 +452,33 @@ describe("mountViewerSelection (DOM strategy)", { tags: ["unit"] }, () => {
     );
     expect(rowBadges).toEqual(["[1]", "[2]"]);
 
-    const badge = shadow.querySelector<HTMLSpanElement>(".badge")!;
     expect(badge.hidden).toBe(false);
     expect(badge.textContent).toBe("2");
     expect(shadow.querySelector(".count")?.textContent).toBe("2 cited");
 
-    // Clicking item row copies [1] to clipboard and shows brief copied feedback
-    const copyBtn = shadow.querySelector<HTMLButtonElement>(
-      '[data-locator="sec-1/h1"] [data-action="copy"]',
+    // No copy button in rows; each row has exactly 2 buttons (item focus + remove)
+    expect(shadow.querySelector('[data-action="copy"]')).toBeNull();
+    const row1 = shadow.querySelector<HTMLDivElement>(
+      '[data-locator="sec-1/h1"]',
     )!;
-    copyBtn.click();
-    await Promise.resolve();
+    expect(row1.querySelectorAll("button")).toHaveLength(2);
+
+    // Programmatic copyReference writes [1] to clipboard
+    expect(await controller.copyReference("sec-1/h1")).toBe(true);
     expect(writeText).toHaveBeenLastCalledWith("[1]");
-    expect(copyBtn.getAttribute("data-copied")).toBe("true");
-    expect(copyBtn.title).toBe("已复制");
-    const copiedPill = copyBtn.querySelector<HTMLSpanElement>(".copied-pill")!;
-    expect(copiedPill.hidden).toBe(false);
 
-    // After timeout, copied feedback reverts cleanly
-    vi.advanceTimersByTime(1250);
-    expect(copyBtn.getAttribute("data-copied")).toBeNull();
-    expect(copiedPill.hidden).toBe(true);
-    expect(copyBtn.title).toBe("Copy [1]");
-
-    // Clicking Locate button scrolls and pulses target
+    // Clicking the Citation item itself scrolls and pulses target
     const scrollIntoView = vi.fn();
     Object.defineProperty(heading, "scrollIntoView", {
       configurable: true,
       value: scrollIntoView,
     });
-    shadow
-      .querySelector<HTMLButtonElement>(
-        '[data-locator="sec-1/h1"] [data-action="focus"]',
-      )!
-      .click();
+    const focusBtn = shadow.querySelector<HTMLButtonElement>(
+      '[data-locator="sec-1/h1"] [data-action="focus"]',
+    )!;
+    expect(focusBtn.className).toBe("item-focus");
+    expect(focusBtn.title).toBe("Locate [1]");
+    focusBtn.click();
     expect(scrollIntoView).toHaveBeenCalledTimes(1);
     expect(shadow.querySelector(".box-pulse")).not.toBeNull();
     vi.advanceTimersByTime(950);
@@ -2410,3 +2409,334 @@ describe(
     });
   },
 );
+
+describe("mountViewerSelection theme sync", { tags: ["unit"] }, () => {
+  function createThemedRuntime(initialTheme?: string) {
+    let hostContext: { readonly theme?: string } =
+      initialTheme !== undefined ? { theme: initialTheme } : {};
+    const hostContextListeners = new Set<
+      (ctx: { readonly theme?: string }) => void
+    >();
+    const unsubscribeHostContext = vi.fn();
+
+    const runtime: ViewerSelectionRuntime = {
+      get hostContext() {
+        return hostContext;
+      },
+      subscribeHostContext(listener) {
+        hostContextListeners.add(listener);
+        return () => {
+          hostContextListeners.delete(listener);
+          unsubscribeHostContext();
+        };
+      },
+      scheduleModelContext: vi.fn(() => Promise.resolve()),
+    };
+
+    function emitHostContext(next: { readonly theme?: string }): void {
+      hostContext = next;
+      for (const listener of [...hostContextListeners]) {
+        listener(next);
+      }
+    }
+
+    return {
+      runtime,
+      emitHostContext,
+      hostContextListeners,
+      unsubscribeHostContext,
+    };
+  }
+
+  function getHost(): HTMLElement {
+    const host = document.querySelector<HTMLElement>(
+      "[data-ipab-selection-host]",
+    );
+    if (!host) {
+      throw new Error("Selection Shadow DOM host not found");
+    }
+    return host;
+  }
+
+  it("follows initial hostContext.theme and live subscribeHostContext updates in default auto mode", () => {
+    const mock = createThemedRuntime("dark");
+    const controller = mountViewerSelection(mock.runtime, {
+      strategy: { type: "custom" },
+    });
+
+    const host = getHost();
+    const styleText =
+      host.shadowRoot?.querySelector("style")?.textContent ?? "";
+    expect(styleText).toContain(':host([data-theme="dark"])');
+    expect(styleText).toContain(':host(:not([data-theme="light"]))');
+    expect(host.getAttribute("data-theme")).toBe("dark");
+
+    mock.emitHostContext({ theme: "light" });
+    expect(host.getAttribute("data-theme")).toBe("light");
+
+    mock.emitHostContext({ theme: "high-contrast" });
+    expect(host.hasAttribute("data-theme")).toBe(false);
+
+    mock.emitHostContext({ theme: "dark" });
+    expect(host.getAttribute("data-theme")).toBe("dark");
+
+    mock.emitHostContext({});
+    expect(host.hasAttribute("data-theme")).toBe(false);
+
+    controller.dispose();
+    expect(mock.unsubscribeHostContext).toHaveBeenCalledTimes(1);
+    expect(mock.hostContextListeners.size).toBe(0);
+  });
+
+  it("omits data-theme when hostContext is absent or unknown", () => {
+    const mock = createMockRuntime();
+    const controller = mountViewerSelection(mock.runtime, {
+      strategy: { type: "custom" },
+    });
+
+    expect(getHost().hasAttribute("data-theme")).toBe(false);
+    controller.dispose();
+  });
+
+  it("respects explicit options.theme over hostContext.theme", () => {
+    const mock = createThemedRuntime("dark");
+    const lightController = mountViewerSelection(mock.runtime, {
+      strategy: { type: "custom" },
+      theme: "light",
+    });
+
+    expect(getHost().getAttribute("data-theme")).toBe("light");
+    mock.emitHostContext({ theme: "dark" });
+    expect(getHost().getAttribute("data-theme")).toBe("light");
+    lightController.dispose();
+
+    const lightMock = createThemedRuntime("light");
+    const darkController = mountViewerSelection(lightMock.runtime, {
+      strategy: { type: "custom" },
+      theme: "dark",
+    });
+
+    expect(getHost().getAttribute("data-theme")).toBe("dark");
+    lightMock.emitHostContext({ theme: "light" });
+    expect(getHost().getAttribute("data-theme")).toBe("dark");
+    darkController.dispose();
+  });
+
+  it("supports dynamic controller.setTheme and becomes a no-op after dispose", () => {
+    let capturedListener:
+      ((ctx: { readonly theme?: string }) => void) | undefined;
+    const runtime: ViewerSelectionRuntime = {
+      hostContext: { theme: "light" },
+      subscribeHostContext(listener) {
+        capturedListener = listener;
+        return () => {};
+      },
+      scheduleModelContext: vi.fn(() => Promise.resolve()),
+    };
+
+    const controller = mountViewerSelection(runtime, {
+      strategy: { type: "custom" },
+    });
+    const host = getHost();
+    expect(host.getAttribute("data-theme")).toBe("light");
+
+    controller.setTheme("dark");
+    expect(host.getAttribute("data-theme")).toBe("dark");
+
+    capturedListener?.({ theme: "light" });
+    expect(host.getAttribute("data-theme")).toBe("dark");
+
+    controller.setTheme("light");
+    expect(host.getAttribute("data-theme")).toBe("light");
+
+    capturedListener?.({ theme: "dark" });
+    expect(host.getAttribute("data-theme")).toBe("light");
+
+    controller.setTheme("auto");
+    expect(host.getAttribute("data-theme")).toBe("dark");
+
+    capturedListener?.({});
+    expect(host.hasAttribute("data-theme")).toBe(false);
+
+    controller.dispose();
+    controller.setTheme("dark");
+    capturedListener?.({ theme: "light" });
+    expect(host.hasAttribute("data-theme")).toBe(false);
+  });
+});
+
+describe("overlay target visibility filtering", { tags: ["unit"] }, () => {
+  it("respects strategy.isTargetVisible and refreshes overlays on syncDom()", () => {
+    const mock = createMockRuntime();
+    const root = document.createElement("div");
+
+    const slide1 = document.createElement("section");
+    slide1.setAttribute(VIEWER_TARGET_ATTR, "slide-1:title");
+    slide1.setAttribute(VIEWER_LABEL_ATTR, "Slide 1 Title");
+    slide1.getBoundingClientRect = () => new DOMRect(10, 20, 200, 40);
+
+    const slide2 = document.createElement("section");
+    slide2.setAttribute(VIEWER_TARGET_ATTR, "slide-2:title");
+    slide2.setAttribute(VIEWER_LABEL_ATTR, "Slide 2 Title");
+    slide2.getBoundingClientRect = () => new DOMRect(10, 80, 200, 40);
+
+    root.append(slide1, slide2);
+    document.body.appendChild(root);
+
+    let activeSlide = "slide-1";
+    const isTargetVisible = vi.fn(
+      (locator: string, el: Element) =>
+        locator.startsWith(`${activeSlide}:`) && el.isConnected,
+    );
+
+    const controller = mountViewerSelection(mock.runtime, {
+      strategy: { type: "dom", root, isTargetVisible },
+    });
+
+    controller.setTargets([
+      { locator: "slide-1:title", label: "Slide 1 Title" },
+      { locator: "slide-2:title", label: "Slide 2 Title" },
+    ]);
+    controller.setExpanded(true);
+
+    const shadow = getShadow();
+    // Both citations remain in snapshot and panel
+    expect(controller.getSnapshot().items.map((item) => item.locator)).toEqual([
+      "slide-1:title",
+      "slide-2:title",
+    ]);
+    expect(shadow.querySelectorAll(".item")).toHaveLength(2);
+
+    // Only slide-1 overlay box and badge are rendered
+    expect(shadow.querySelectorAll(".box-selected")).toHaveLength(1);
+    expect(
+      [...shadow.querySelectorAll(".box-ref-badge")].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(["[1]"]);
+
+    // Hovering and focusing an off-page target must not draw hover/pulse overlays
+    controller.setPicking(true);
+    slide2.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+    expect(shadow.querySelectorAll(".box-hover")).toHaveLength(0);
+    expect(shadow.querySelectorAll(".hover-pill")).toHaveLength(0);
+
+    const focusSlide2Btn = shadow.querySelector<HTMLButtonElement>(
+      '.item[data-locator="slide-2:title"] [data-action="focus"]',
+    );
+    focusSlide2Btn?.click();
+    expect(shadow.querySelectorAll(".box-pulse")).toHaveLength(0);
+
+    // Switch active slide and call syncDom() -> slide-2 overlay appears, slide-1 hides
+    activeSlide = "slide-2";
+    controller.syncDom();
+
+    expect(controller.getSnapshot().items.map((item) => item.locator)).toEqual([
+      "slide-1:title",
+      "slide-2:title",
+    ]);
+    expect(shadow.querySelectorAll(".item")).toHaveLength(2);
+    expect(shadow.querySelectorAll(".box-selected")).toHaveLength(1);
+    expect(
+      [...shadow.querySelectorAll(".box-ref-badge")].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(["[2]"]);
+    expect(shadow.querySelectorAll(".box-pulse")).toHaveLength(1);
+
+    controller.dispose();
+  });
+
+  it("automatically hides overlays for hidden CSS/attribute targets while preserving citations", () => {
+    const mock = createMockRuntime();
+    const root = document.createElement("div");
+
+    const makeTarget = (locator: string, label: string): HTMLDivElement => {
+      const el = document.createElement("div");
+      el.setAttribute(VIEWER_TARGET_ATTR, locator);
+      el.setAttribute(VIEWER_LABEL_ATTR, label);
+      el.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+      return el;
+    };
+
+    const visible = makeTarget("t-visible", "Visible");
+    visible.getBoundingClientRect = () => new DOMRect(20, 30, 120, 32);
+
+    const displayNone = makeTarget("t-display-none", "Display None");
+    displayNone.style.display = "none";
+
+    const visHidden = makeTarget("t-vis-hidden", "Visibility Hidden");
+    visHidden.style.visibility = "hidden";
+
+    const visCollapse = makeTarget("t-vis-collapse", "Visibility Collapse");
+    visCollapse.style.visibility = "collapse";
+
+    const opacityZero = makeTarget("t-opacity-zero", "Opacity Zero");
+    opacityZero.style.opacity = "0";
+
+    const hiddenAttr = makeTarget("t-hidden-attr", "Hidden Attr");
+    hiddenAttr.setAttribute("hidden", "");
+
+    const inertAttr = makeTarget("t-inert-attr", "Inert Attr");
+    inertAttr.setAttribute("inert", "");
+
+    const ariaHiddenAncestor = document.createElement("section");
+    ariaHiddenAncestor.setAttribute("aria-hidden", "true");
+    const insideAriaHidden = makeTarget("t-aria-hidden", "Inside Aria Hidden");
+    ariaHiddenAncestor.appendChild(insideAriaHidden);
+
+    root.append(
+      visible,
+      displayNone,
+      visHidden,
+      visCollapse,
+      opacityZero,
+      hiddenAttr,
+      inertAttr,
+      ariaHiddenAncestor,
+    );
+    document.body.appendChild(root);
+
+    const controller = mountViewerSelection(mock.runtime, {
+      strategy: { type: "dom", root },
+    });
+
+    const targets = [
+      { locator: "t-visible", label: "Visible" },
+      { locator: "t-display-none", label: "Display None" },
+      { locator: "t-vis-hidden", label: "Visibility Hidden" },
+      { locator: "t-vis-collapse", label: "Visibility Collapse" },
+      { locator: "t-opacity-zero", label: "Opacity Zero" },
+      { locator: "t-hidden-attr", label: "Hidden Attr" },
+      { locator: "t-inert-attr", label: "Inert Attr" },
+      { locator: "t-aria-hidden", label: "Inside Aria Hidden" },
+    ];
+    controller.setTargets(targets);
+    controller.setExpanded(true);
+
+    const shadow = getShadow();
+    // All 8 citations are preserved in snapshot and panel
+    expect(controller.getSnapshot().items).toHaveLength(8);
+    expect(shadow.querySelectorAll(".item")).toHaveLength(8);
+
+    // Only the genuinely visible target draws a highlight box and ref badge
+    expect(shadow.querySelectorAll(".box-selected")).toHaveLength(1);
+    const badges = [...shadow.querySelectorAll(".box-ref-badge")];
+    expect(badges).toHaveLength(1);
+    expect(badges[0]?.textContent).toBe("[1]");
+
+    // Revealing the ancestor and calling syncDom() renders its overlay
+    ariaHiddenAncestor.removeAttribute("aria-hidden");
+    insideAriaHidden.getBoundingClientRect = () => new DOMRect(20, 80, 120, 32);
+    controller.syncDom();
+
+    expect(shadow.querySelectorAll(".box-selected")).toHaveLength(2);
+    expect(
+      [...shadow.querySelectorAll(".box-ref-badge")].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(["[1]", "[8]"]);
+
+    controller.dispose();
+  });
+});

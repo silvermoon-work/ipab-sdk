@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-17
+
 ### Changed
 
 - Aligned core IPAB dependencies (`@ipab/app-protocol`, `@ipab/bundle`,

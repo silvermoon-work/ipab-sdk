@@ -67,9 +67,7 @@ async function flushMicrotasks(): Promise<void> {
 
 function createElement(): IpabBundleSnapshotsElement {
   registerBundleSnapshotsElement();
-  const el = document.createElement(
-    DEFAULT_SNAPSHOTS_TAG_NAME,
-  ) as IpabBundleSnapshotsElement;
+  const el = document.createElement(DEFAULT_SNAPSHOTS_TAG_NAME);
   document.body.appendChild(el);
   return el;
 }

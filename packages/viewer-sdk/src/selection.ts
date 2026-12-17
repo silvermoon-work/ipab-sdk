@@ -37,12 +37,46 @@ export interface ViewerDomSelectionStrategy {
   readonly root?: ParentNode;
   readonly onSelectionsChange?: (items: readonly ViewerSelectionItem[]) => void;
   readonly onPickingChange?: (picking: boolean) => void;
+  /**
+   * Optional pre-focus navigation hook invoked **before** DOM resolution,
+   * scrolling, and highlight/pulse rendering for **both** Citations panel
+   * Locate clicks and Agent `set_citations` focus directives.
+   *
+   * Paginated, tabbed, or collapsible views (such as reveal.js slide decks)
+   * should use this hook to reveal or navigate to hidden targets synchronously
+   * or asynchronously. `scroll: false` only suppresses `scrollIntoView` and
+   * never suppresses this hook.
+   *
+   * Newer focus requests supersede stale in-flight async hooks, throwing or
+   * rejected hooks fail safely without corrupting selection state, and
+   * `dispose()` cancels pending focus completions.
+   */
+  readonly onFocusTarget?: (
+    locator: string,
+    options: { readonly scroll: boolean },
+  ) => void | Promise<void>;
+  /**
+   * Optional predicate to check whether a citation locator still exists in
+   * the underlying document.
+   *
+   * By default, `syncDom()` **preserves** citations whose DOM elements are
+   * not currently mounted (e.g., paginated slides, multi-page wikis,
+   * collapsed trees, virtual lists), only skipping their overlay highlight
+   * while unmounted.
+   *
+   * Supply `isTargetValid` to prune citations whose targets have genuinely
+   * been removed from the underlying document.
+   */
+  readonly isTargetValid?: (locator: string) => boolean;
 }
 
 export interface ViewerCustomSelectionStrategy {
   readonly type: "custom";
   readonly onPickingChange?: (picking: boolean) => void;
-  readonly onFocusTarget?: (locator: string) => void;
+  readonly onFocusTarget?: (
+    locator: string,
+    options?: { readonly scroll: boolean },
+  ) => void | Promise<void>;
   readonly onSelectionsChange?: (items: readonly ViewerSelectionItem[]) => void;
 }
 
@@ -66,6 +100,8 @@ export interface MountViewerSelectionOptions {
   readonly document?: Document;
   readonly window?: Window;
   readonly position?: ViewerSelectionPosition;
+  /** Whether users can drag the floating Citations button or panel header to reposition it within the viewport (defaults to `true`). */
+  readonly draggable?: boolean;
   readonly zIndex?: ViewerSelectionZIndex;
   readonly labels?: Partial<ViewerSelectionLabels>;
   readonly debounceMs?: number;
@@ -90,6 +126,8 @@ export interface ViewerSelectionController {
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const COPIED_FEEDBACK_MS = 1200;
+const DRAG_THRESHOLD_PX = 5;
+const DOCK_VIEWPORT_MARGIN_PX = 8;
 
 interface SvgIconSpec {
   readonly paths: readonly string[];
@@ -282,6 +320,18 @@ function createStyles(
   flex-direction: column;
   gap: 8px;
   ${dockPos}
+}
+.dock[data-draggable="true"] .fab,
+.dock[data-draggable="true"] .header {
+  touch-action: none;
+  user-select: none;
+}
+.dock[data-draggable="true"] .header {
+  cursor: grab;
+}
+.dock[data-dragging="true"] .fab,
+.dock[data-dragging="true"] .header {
+  cursor: grabbing;
 }
 .fab {
   position: relative;
@@ -659,11 +709,21 @@ function isTargetSame(
   );
 }
 
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "then" in value &&
+    typeof (value as { readonly then?: unknown }).then === "function"
+  );
+}
+
 /**
  * Mounts the Shadow DOM citations overlay, floating FAB, and Citations panel for a Viewer View.
  *
- * Same-bundle revision updates preserve surviving citations (pruning removed DOM nodes),
- * while `load_bundle` to a new `bundle.cid` auto-clears stale citations.
+ * Same-bundle revision updates preserve surviving citations (keeping unmounted
+ * DOM targets unless pruned via `isTargetValid`), while `load_bundle` to a new
+ * `bundle.cid` auto-clears stale citations.
  */
 export function mountViewerSelection(
   runtime: ViewerSelectionRuntime,
@@ -686,6 +746,7 @@ export function mountViewerSelection(
     ...options.labels,
   };
   const position: ViewerSelectionPosition = options.position ?? "bottom-right";
+  const draggable = options.draggable !== false;
   const formatContext = options.formatContext ?? formatSelectionModelContext;
   const strategy = options.strategy;
   const domRoot: ParentNode =
@@ -700,8 +761,10 @@ export function mountViewerSelection(
   let bundleCid: string | null = readBundleCid(runtime.current);
   let items: ViewerSelectionItem[] = [];
   let focusedLocator: string | null = null;
+  let focusRequestSeq = 0;
   let hoveredElement: Element | null = null;
   let pulseElement: Element | null = null;
+  let pulseLocator: string | null = null;
   let pulseTimer: ReturnType<typeof setTimeout> | undefined;
   const copiedTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -720,6 +783,9 @@ export function mountViewerSelection(
 
   const dockEl = doc.createElement("div");
   dockEl.className = "dock";
+  if (draggable) {
+    dockEl.setAttribute("data-draggable", "true");
+  }
   shadow.appendChild(dockEl);
 
   const panelEl = doc.createElement("div");
@@ -964,15 +1030,23 @@ export function mountViewerSelection(
     return map;
   }
 
-  function computeVisibleClipRect(element: Element): ClipBounds {
-    const viewportWidth =
+  function getViewportSize(): {
+    readonly width: number;
+    readonly height: number;
+  } {
+    const width =
       win && win.innerWidth > 0
         ? win.innerWidth
         : doc.documentElement.clientWidth;
-    const viewportHeight =
+    const height =
       win && win.innerHeight > 0
         ? win.innerHeight
         : doc.documentElement.clientHeight;
+    return { width, height };
+  }
+
+  function computeVisibleClipRect(element: Element): ClipBounds {
+    const { width: viewportWidth, height: viewportHeight } = getViewportSize();
     const clip: ClipBounds = {
       top: 0,
       left: 0,
@@ -1048,10 +1122,15 @@ export function mountViewerSelection(
 
     if (pulseElement && isWithinRoot(pulseElement)) {
       const bounds = computeVisibleClipRect(pulseElement);
-      const clipped = clipRectToBounds(
+      const matchedItem =
+        pulseLocator !== null
+          ? items.find((item) => item.locator === pulseLocator)
+          : undefined;
+      const pulseRect = resolveTargetRect(
         pulseElement.getBoundingClientRect(),
-        bounds,
+        matchedItem?.region,
       );
+      const clipped = clipRectToBounds(pulseRect, bounds);
       if (clipped) {
         appendRectBox(clipped, "box-pulse");
       }
@@ -1168,8 +1247,6 @@ export function mountViewerSelection(
     focusBtn.title = labels.focusTarget;
     focusBtn.appendChild(createIcon(doc, ICONS.locate));
     focusBtn.addEventListener("click", () => {
-      focusedLocator = item.locator;
-      updateFocusedRowAttributes();
       focusTarget(item.locator);
     });
     rowActions.appendChild(focusBtn);
@@ -1274,28 +1351,90 @@ export function mountViewerSelection(
     focusOptions?: { readonly scroll?: boolean },
   ): void {
     if (disposed) return;
+    const seq = ++focusRequestSeq;
+    const scroll = focusOptions?.scroll !== false;
+
+    const markFocused = (): void => {
+      focusedLocator = locator;
+      updateFocusedRowAttributes();
+      if (expanded) {
+        const rowEntry = itemRows.get(locator);
+        if (rowEntry && typeof rowEntry.row.scrollIntoView === "function") {
+          rowEntry.row.scrollIntoView({ block: "nearest" });
+        }
+      }
+    };
+
     if (strategy.type === "custom") {
-      strategy.onFocusTarget?.(locator);
+      const completeCustomFocus = (): void => {
+        if (disposed || seq !== focusRequestSeq) return;
+        markFocused();
+      };
+      let hookResult: void | Promise<void>;
+      try {
+        hookResult = strategy.onFocusTarget?.(locator, { scroll });
+      } catch {
+        /* Safe failure: keep citations and focus state intact */
+        return;
+      }
+      if (isThenable(hookResult)) {
+        void Promise.resolve(hookResult).then(
+          () => {
+            completeCustomFocus();
+          },
+          () => {
+            /* Safe failure: keep citations and focus state intact */
+          },
+        );
+        return;
+      }
+      completeCustomFocus();
       return;
     }
-    const entry = queryDomTargets().get(locator);
-    if (!entry) return;
-    if (
-      focusOptions?.scroll !== false &&
-      typeof entry.element.scrollIntoView === "function"
-    ) {
-      entry.element.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
-    pulseElement = entry.element;
-    if (pulseTimer !== undefined) {
-      clearTimeout(pulseTimer);
-    }
-    pulseTimer = setTimeout(() => {
-      pulseTimer = undefined;
-      pulseElement = null;
+
+    const completeDomFocus = (): void => {
+      if (disposed || seq !== focusRequestSeq) return;
+      const entry = queryDomTargets().get(locator);
+      if (!entry) {
+        renderOverlay();
+        return;
+      }
+      markFocused();
+      if (scroll && typeof entry.element.scrollIntoView === "function") {
+        entry.element.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      pulseElement = entry.element;
+      pulseLocator = locator;
+      if (pulseTimer !== undefined) {
+        clearTimeout(pulseTimer);
+      }
+      pulseTimer = setTimeout(() => {
+        pulseTimer = undefined;
+        pulseElement = null;
+        pulseLocator = null;
+        renderOverlay();
+      }, 900);
       renderOverlay();
-    }, 900);
-    renderOverlay();
+    };
+
+    let hookResult: void | Promise<void>;
+    try {
+      hookResult = strategy.onFocusTarget?.(locator, { scroll });
+    } catch {
+      return;
+    }
+    if (isThenable(hookResult)) {
+      void Promise.resolve(hookResult).then(
+        () => {
+          completeDomFocus();
+        },
+        () => {
+          /* Safe failure: keep citations and focus state intact */
+        },
+      );
+      return;
+    }
+    completeDomFocus();
   }
 
   // DOM picking event handlers
@@ -1340,6 +1479,197 @@ export function mountViewerSelection(
     }
   }
 
+  // Draggable dock state & handlers
+  interface DragSession {
+    readonly handle: HTMLElement;
+    readonly pointerId: number;
+    readonly startX: number;
+    readonly startY: number;
+    readonly startFabLeft: number;
+    readonly startFabTop: number;
+    readonly fromFab: boolean;
+    moved: boolean;
+  }
+
+  let dragSession: DragSession | null = null;
+  let customFabPos: { readonly left: number; readonly top: number } | null =
+    null;
+  let suppressNextFabClick = false;
+  let suppressClickTimer: ReturnType<typeof setTimeout> | undefined;
+  const dragEventTarget: EventTarget = win ?? doc;
+
+  function applyFabAnchoredDockPosition(
+    rawFabLeft: number,
+    rawFabTop: number,
+  ): void {
+    const { width: viewportWidth, height: viewportHeight } = getViewportSize();
+    const fabRect = fabBtn.getBoundingClientRect();
+    const dockRect = dockEl.getBoundingClientRect();
+    const margin = DOCK_VIEWPORT_MARGIN_PX;
+
+    const fabW = fabRect.width;
+    const fabH = fabRect.height;
+    const maxFabLeft = Math.max(margin, viewportWidth - fabW - margin);
+    const maxFabTop = Math.max(margin, viewportHeight - fabH - margin);
+    const fabLeft = Math.min(Math.max(rawFabLeft, margin), maxFabLeft);
+    const fabTop = Math.min(Math.max(rawFabTop, margin), maxFabTop);
+    customFabPos = { left: fabLeft, top: fabTop };
+
+    const fabCenterX = fabLeft + fabW / 2;
+    const fabCenterY = fabTop + fabH / 2;
+
+    const maxDockHorizontal = Math.max(
+      margin,
+      viewportWidth - dockRect.width - margin,
+    );
+    if (fabCenterX >= viewportWidth / 2) {
+      dockEl.style.alignItems = "flex-end";
+      const desiredRight = viewportWidth - (fabLeft + fabW);
+      const right = Math.min(Math.max(desiredRight, margin), maxDockHorizontal);
+      dockEl.style.right = `${String(right)}px`;
+      dockEl.style.left = "auto";
+    } else {
+      dockEl.style.alignItems = "flex-start";
+      const left = Math.min(Math.max(fabLeft, margin), maxDockHorizontal);
+      dockEl.style.left = `${String(left)}px`;
+      dockEl.style.right = "auto";
+    }
+
+    const maxDockVertical = Math.max(
+      margin,
+      viewportHeight - dockRect.height - margin,
+    );
+    if (fabCenterY >= viewportHeight / 2) {
+      dockEl.style.flexDirection = "column";
+      const desiredBottom = viewportHeight - (fabTop + fabH);
+      const bottom = Math.min(Math.max(desiredBottom, margin), maxDockVertical);
+      dockEl.style.bottom = `${String(bottom)}px`;
+      dockEl.style.top = "auto";
+    } else {
+      dockEl.style.flexDirection = "column-reverse";
+      const top = Math.min(Math.max(fabTop, margin), maxDockVertical);
+      dockEl.style.top = `${String(top)}px`;
+      dockEl.style.bottom = "auto";
+    }
+  }
+
+  function cleanupDragSession(): void {
+    if (!dragSession) return;
+    const { handle, pointerId } = dragSession;
+    dragSession = null;
+    dockEl.removeAttribute("data-dragging");
+    dragEventTarget.removeEventListener("pointermove", onDragPointerMove);
+    dragEventTarget.removeEventListener("pointerup", onDragPointerEnd);
+    dragEventTarget.removeEventListener("pointercancel", onDragPointerEnd);
+    if (typeof handle.releasePointerCapture === "function") {
+      try {
+        handle.releasePointerCapture(pointerId);
+      } catch {
+        /* Ignore if pointer capture was already released. */
+      }
+    }
+  }
+
+  function onDragPointerMove(event: Event): void {
+    if (!dragSession || disposed) return;
+    const pe = event as PointerEvent;
+    const pointerId = typeof pe.pointerId === "number" ? pe.pointerId : 0;
+    if (pointerId !== dragSession.pointerId) return;
+    const dx = pe.clientX - dragSession.startX;
+    const dy = pe.clientY - dragSession.startY;
+    if (!dragSession.moved) {
+      if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+      dragSession.moved = true;
+      dockEl.setAttribute("data-dragging", "true");
+      if (dragSession.fromFab) {
+        suppressNextFabClick = true;
+      }
+    }
+    applyFabAnchoredDockPosition(
+      dragSession.startFabLeft + dx,
+      dragSession.startFabTop + dy,
+    );
+  }
+
+  function onDragPointerEnd(event: Event): void {
+    if (!dragSession) return;
+    const pe = event as PointerEvent;
+    const pointerId = typeof pe.pointerId === "number" ? pe.pointerId : 0;
+    if (pointerId !== dragSession.pointerId) return;
+    const { moved, fromFab } = dragSession;
+    cleanupDragSession();
+    if (moved && fromFab) {
+      if (suppressClickTimer !== undefined) {
+        clearTimeout(suppressClickTimer);
+      }
+      suppressClickTimer = setTimeout(() => {
+        suppressClickTimer = undefined;
+        suppressNextFabClick = false;
+      }, 0);
+    }
+  }
+
+  function startDrag(
+    handle: HTMLElement,
+    fromFab: boolean,
+    event: Event,
+  ): void {
+    if (disposed || !draggable || dragSession !== null) return;
+    const pe = event as PointerEvent;
+    if (pe.button !== 0) return;
+    if (!fromFab) {
+      const target = pe.target;
+      const targetEl =
+        target instanceof Element
+          ? target
+          : target instanceof Node
+            ? target.parentElement
+            : null;
+      if (targetEl?.closest("button") !== null) return;
+    }
+
+    suppressNextFabClick = false;
+    const fabRect = fabBtn.getBoundingClientRect();
+    const pointerId = typeof pe.pointerId === "number" ? pe.pointerId : 0;
+    dragSession = {
+      handle,
+      pointerId,
+      startX: pe.clientX,
+      startY: pe.clientY,
+      startFabLeft: customFabPos ? customFabPos.left : fabRect.left,
+      startFabTop: customFabPos ? customFabPos.top : fabRect.top,
+      fromFab,
+      moved: false,
+    };
+
+    if (typeof handle.setPointerCapture === "function") {
+      try {
+        handle.setPointerCapture(pointerId);
+      } catch {
+        /* Ignore synthetic pointer events without an active pointer. */
+      }
+    }
+    dragEventTarget.addEventListener("pointermove", onDragPointerMove);
+    dragEventTarget.addEventListener("pointerup", onDragPointerEnd);
+    dragEventTarget.addEventListener("pointercancel", onDragPointerEnd);
+  }
+
+  function onFabPointerDown(event: Event): void {
+    startDrag(fabBtn, true, event);
+  }
+
+  function onHeaderPointerDown(event: Event): void {
+    startDrag(headerEl, false, event);
+  }
+
+  function onWindowResize(): void {
+    if (disposed) return;
+    if (customFabPos !== null) {
+      applyFabAnchoredDockPosition(customFabPos.left, customFabPos.top);
+    }
+    onViewportChange();
+  }
+
   let pickingListenersAttached = false;
   function updatePickingListeners(): void {
     if (picking && !pickingListenersAttached && !disposed) {
@@ -1360,13 +1690,23 @@ export function mountViewerSelection(
     }
   }
 
+  if (strategy.type === "dom" || draggable) {
+    win?.addEventListener("resize", onWindowResize);
+  }
   if (strategy.type === "dom") {
-    win?.addEventListener("resize", onViewportChange);
     win?.addEventListener("scroll", onViewportChange, true);
+  }
+  if (draggable) {
+    fabBtn.addEventListener("pointerdown", onFabPointerDown);
+    headerEl.addEventListener("pointerdown", onHeaderPointerDown);
   }
 
   // UI event handlers
   fabBtn.addEventListener("click", () => {
+    if (suppressNextFabClick) {
+      suppressNextFabClick = false;
+      return;
+    }
     const next = !expanded;
     setExpanded(next);
     setPicking(next);
@@ -1402,6 +1742,9 @@ export function mountViewerSelection(
     if (isDisposed() || expanded === next) return;
     expanded = next;
     render();
+    if (customFabPos !== null) {
+      applyFabAnchoredDockPosition(customFabPos.left, customFabPos.top);
+    }
   }
 
   function addTarget(target: ViewerSelectionTarget): void {
@@ -1476,6 +1819,7 @@ export function mountViewerSelection(
     if (isDisposed() || items.length === 0) return;
     items = [];
     focusedLocator = null;
+    pulseLocator = null;
     nextRef = 1;
     notifySelectionsChanged();
     render();
@@ -1490,7 +1834,11 @@ export function mountViewerSelection(
     for (const item of items) {
       const entry = domMap.get(item.locator);
       if (!entry) {
-        changed = true;
+        if (strategy.isTargetValid && !strategy.isTargetValid(item.locator)) {
+          changed = true;
+          continue;
+        }
+        next.push(item);
         continue;
       }
       const nextTarget: ViewerSelectionTarget = item.region
@@ -1505,6 +1853,12 @@ export function mountViewerSelection(
     }
     if (changed) {
       items = next;
+      if (
+        focusedLocator !== null &&
+        !items.some((item) => item.locator === focusedLocator)
+      ) {
+        focusedLocator = null;
+      }
       if (items.length === 0) {
         nextRef = 1;
       }
@@ -1594,6 +1948,9 @@ export function mountViewerSelection(
       ) {
         focusedLocator = null;
       }
+      if (items.length === 0) {
+        pulseLocator = null;
+      }
     }
 
     let pickingChanged = false;
@@ -1624,6 +1981,9 @@ export function mountViewerSelection(
       notifySelectionsChanged();
     }
     render();
+    if (directive.panelOpen !== undefined && customFabPos !== null) {
+      applyFabAnchoredDockPosition(customFabPos.left, customFabPos.top);
+    }
     if (citationsChanged) {
       void syncModelContext(items.length === 0);
     }
@@ -1643,14 +2003,6 @@ export function mountViewerSelection(
     }
 
     if (targetFocusLocator !== null) {
-      focusedLocator = targetFocusLocator;
-      updateFocusedRowAttributes();
-      if (expanded) {
-        const rowEntry = itemRows.get(targetFocusLocator);
-        if (rowEntry && typeof rowEntry.row.scrollIntoView === "function") {
-          rowEntry.row.scrollIntoView({ block: "nearest" });
-        }
-      }
       focusTarget(targetFocusLocator, { scroll: directive.scroll !== false });
     }
   }
@@ -1691,6 +2043,14 @@ export function mountViewerSelection(
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    focusRequestSeq += 1;
+    pulseElement = null;
+    pulseLocator = null;
+    cleanupDragSession();
+    if (suppressClickTimer !== undefined) {
+      clearTimeout(suppressClickTimer);
+      suppressClickTimer = undefined;
+    }
     if (pulseTimer !== undefined) {
       clearTimeout(pulseTimer);
       pulseTimer = undefined;
@@ -1700,8 +2060,14 @@ export function mountViewerSelection(
     }
     copiedTimers.clear();
     updatePickingListeners();
+    if (draggable) {
+      fabBtn.removeEventListener("pointerdown", onFabPointerDown);
+      headerEl.removeEventListener("pointerdown", onHeaderPointerDown);
+    }
+    if (strategy.type === "dom" || draggable) {
+      win?.removeEventListener("resize", onWindowResize);
+    }
     if (strategy.type === "dom") {
-      win?.removeEventListener("resize", onViewportChange);
       win?.removeEventListener("scroll", onViewportChange, true);
     }
     unsubscribeRuntime?.();

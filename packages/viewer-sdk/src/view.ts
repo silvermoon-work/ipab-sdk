@@ -142,6 +142,9 @@ export interface ViewerRuntime<Model> {
     options: ViewerEmbeddedSessionHostBridgeOptions,
   ): EmbeddedSessionHostBridge;
   query(name: string, input?: Record<string, unknown>): Promise<CallToolResult>;
+  setViewState<ViewState = unknown>(
+    state: ViewState,
+  ): Promise<ViewerSessionState<Model>>;
   close(): Promise<void>;
 }
 
@@ -189,6 +192,7 @@ export interface SubscribeViewerSessionUpdatesOptions<
   readonly initialPendingDraftCid?: string | null;
   readonly initialBundleCid?: string | null;
   readonly initialCitationsSeq?: number | null;
+  readonly initialViewStateSeq?: number | null;
   readonly initialEventSeq?: number;
   readonly debounceMs?: number;
   readonly fallbackPollIntervalMs?: number;
@@ -212,6 +216,7 @@ export interface ViewerSessionUpdateSubscription {
     readonly pendingDraftCid?: string | null;
     readonly bundleCid?: string | null;
     readonly citationsSeq?: number | null;
+    readonly viewStateSeq?: number | null;
   }): void;
   refresh(): Promise<void>;
   unsubscribe(): void;
@@ -235,10 +240,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   );
 }
 
-function cloneQueryArguments(value: unknown): Record<string, unknown> {
-  if (!isPlainObject(value)) {
-    throw new Error("Tool arguments must be a plain JSON object");
-  }
+function cloneJsonValue<T>(value: T): T {
   const ancestors = new Set<object>();
   const visit = (item: unknown): void => {
     if (
@@ -291,6 +293,13 @@ function cloneQueryArguments(value: unknown): Record<string, unknown> {
     throw new Error("Tool arguments exceed 768 KiB");
   }
   return structuredClone(value);
+}
+
+function cloneQueryArguments(value: unknown): Record<string, unknown> {
+  if (!isPlainObject(value)) {
+    throw new Error("Tool arguments must be a plain JSON object");
+  }
+  return cloneJsonValue(value);
 }
 
 function parsePendingDraft(
@@ -364,6 +373,7 @@ function extractStateMeta(state: unknown): {
   readonly pendingDraftCid?: string | null;
   readonly bundleCid?: string | null;
   readonly citationsSeq?: number | null;
+  readonly viewStateSeq?: number | null;
 } {
   if (!isRecord(state)) return {};
   const root = isRecord(state["structuredContent"])
@@ -406,6 +416,11 @@ function extractStateMeta(state: unknown): {
           Number.isFinite(citations["seq"])
         ? citations["seq"]
         : undefined;
+  const viewStateSeq =
+    typeof container["viewStateSeq"] === "number" &&
+    Number.isFinite(container["viewStateSeq"])
+      ? container["viewStateSeq"]
+      : undefined;
   return {
     ...(revision !== undefined ? { revision } : {}),
     ...(targetBaseCid !== undefined ? { targetBaseCid } : {}),
@@ -414,6 +429,7 @@ function extractStateMeta(state: unknown): {
     ...(pendingDraftCid !== undefined ? { pendingDraftCid } : {}),
     ...(bundleCid !== undefined ? { bundleCid } : {}),
     ...(citationsSeq !== undefined ? { citationsSeq } : {}),
+    ...(viewStateSeq !== undefined ? { viewStateSeq } : {}),
   };
 }
 
@@ -481,6 +497,7 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
     options.initialPendingDraftCid ?? null;
   let knownBundleCid: string | null = options.initialBundleCid ?? null;
   let knownCitationsSeq: number | null = options.initialCitationsSeq ?? null;
+  let knownViewStateSeq: number | null = options.initialViewStateSeq ?? null;
   let knownEventSeq: number = options.initialEventSeq ?? -1;
   let unsubscribed = false;
   let ended = false;
@@ -551,6 +568,8 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
     const nextBundleCid = meta.bundleCid ?? knownBundleCid;
     const nextCitationsSeq =
       meta.citationsSeq !== undefined ? meta.citationsSeq : knownCitationsSeq;
+    const nextViewStateSeq =
+      meta.viewStateSeq !== undefined ? meta.viewStateSeq : knownViewStateSeq;
 
     const changed =
       nextRevision !== knownRevision ||
@@ -559,7 +578,8 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
       nextDirty !== knownDirty ||
       nextPendingDraftCid !== knownPendingDraftCid ||
       nextBundleCid !== knownBundleCid ||
-      nextCitationsSeq !== knownCitationsSeq;
+      nextCitationsSeq !== knownCitationsSeq ||
+      nextViewStateSeq !== knownViewStateSeq;
 
     if (event !== null && event.eventSeq > knownEventSeq) {
       knownEventSeq = event.eventSeq;
@@ -571,6 +591,7 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
     knownPendingDraftCid = nextPendingDraftCid;
     knownBundleCid = nextBundleCid;
     knownCitationsSeq = nextCitationsSeq;
+    knownViewStateSeq = nextViewStateSeq;
 
     if (fromFallbackPoll && !changed) {
       return;
@@ -692,6 +713,9 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
       }
       if (known.citationsSeq !== undefined) {
         knownCitationsSeq = known.citationsSeq;
+      }
+      if (known.viewStateSeq !== undefined) {
+        knownViewStateSeq = known.viewStateSeq;
       }
     },
     refresh() {
@@ -827,6 +851,7 @@ export async function bootViewer<Model, Container = ViewerViewContainer>(
       pendingDraftCid: next.meta.pendingDraft?.draftCid ?? null,
       bundleCid: next.meta.bundle.cid,
       citationsSeq: next.meta.citations?.seq ?? null,
+      viewStateSeq: next.meta.viewStateSeq ?? null,
     });
     notifyListeners();
   }
@@ -853,6 +878,7 @@ export async function bootViewer<Model, Container = ViewerViewContainer>(
       initialPendingDraftCid: initialState.meta.pendingDraft?.draftCid ?? null,
       initialBundleCid: initialState.meta.bundle.cid,
       initialCitationsSeq: initialState.meta.citations?.seq ?? null,
+      initialViewStateSeq: initialState.meta.viewStateSeq ?? null,
       ...(options.window ? { window: options.window } : {}),
       ...(options.debounceMs !== undefined
         ? { debounceMs: options.debounceMs }
@@ -931,6 +957,24 @@ export async function bootViewer<Model, Container = ViewerViewContainer>(
     },
     async query(name, input = {}) {
       return client.callTool(name, cloneQueryArguments(input));
+    },
+    async setViewState<ViewState = unknown>(
+      state: ViewState,
+    ): Promise<ViewerSessionState<Model>> {
+      const cloned = cloneJsonValue(state);
+      return enqueue(async () => {
+        const result = await client.callTool("set_view_state", {
+          state: cloned,
+        });
+        if (result.isError) {
+          throw new Error(
+            extractToolErrorMessage(result, "set_view_state failed"),
+          );
+        }
+        const next = await fetchViewState();
+        setState(next);
+        return next;
+      });
     },
     async close() {
       return enqueue(async () => {

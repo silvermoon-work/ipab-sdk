@@ -62,6 +62,8 @@ export interface ViewerSessionMeta {
   readonly target: ViewerTargetInfo | null;
   readonly pendingDraft: ViewerPendingDraft | null;
   readonly citations?: ViewerCitationsDirective | null;
+  readonly viewState?: unknown;
+  readonly viewStateSeq?: number;
 }
 
 export interface ViewerSessionState<Model = unknown> {

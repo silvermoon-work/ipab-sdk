@@ -8,21 +8,36 @@ sync.
 
 `@ipab/viewer-sdk` unifies viewing and Agent-driven editing into a single
 `defineViewer` / `createViewerSession` / `runViewer` model with strict
-capability separation:
+capability separation across three state layers:
+
+- **Document `model` (persistent, revisioned)**: Decoded from an immutable
+  Bundle via `codecs`, mutated exclusively by Agent `operators` and committed
+  with `save` (bumping `revision`, `dirty`, and `confirmedCid`).
+- **View-level `viewState` (bidirectional, non-dirty)**: Optional UI/navigation
+  state declared via `viewState: { schema, initial, description? }`, readable
+  and writable by both the Agent (`get_view_state` / `set_view_state`) and the
+  Browser View (`runtime.setViewState(...)`), synced via `meta.viewState` /
+  `meta.viewStateSeq` without changing `revision`, `dirty`, or `confirmedCid`,
+  and re-initialized on `load_bundle`.
+- **Citations (`citations`, non-dirty)**: Human/Agent pointing and selection
+  layer managed by `mountViewerSelection` (`data-ipab-target` DOM strategy or
+  custom strategy) and Agent `set_citations`, syncing `[1]`, `[2]` references
+  via standard MCP Apps `ui/update-model-context`.
 
 - **Human View (Browser, `@ipab/viewer-sdk/view`)**: Read-only rendering of
-  `session_state` (`model` + `meta`), read-only `queries`, lifecycle hooks
-  (`close`), and citation-based element selection via `mountViewerSelection`
-  (`data-ipab-target` DOM strategy or custom strategy), syncing `[1]`, `[2]`
-  citations to the model via standard MCP Apps `ui/update-model-context`.
+  `session_state` (`model` + `meta`), read-only `queries`, optional
+  `setViewState`, lifecycle hooks (`close`), and citation-based selection via
+  `mountViewerSelection`.
 - **Agent / Model (Node MCP Server, `@ipab/viewer-sdk`)**: Full access to
-  read-only `queries` (`visibility: ["model", "app"]`), plus exclusive
-  `visibility: ["model"]` access to write `operators`, `save`, `load_bundle`,
+  read-only `queries` and optional `get_view_state` / `set_view_state`
+  (`visibility: ["model", "app"]`), plus exclusive `visibility: ["model"]`
+  access to write `operators`, `save`, `load_bundle`, `set_citations`,
   `restore_draft`, and `discard_draft`.
 - **In-Place Live Sync (`load_bundle`)**: When an Agent produces or receives a
   new Bundle CID, calling `load_bundle({ bundleCid })` validates the CID,
   decodes it through the matching declared codec, atomically updates the session
-  state, increments `revision`, and reports the update so the host pushes
+  state (and re-evaluates `viewState.initial` when declared), increments
+  `revision`, and reports the update so the host pushes
   `ui/notifications/session-updated` to refresh the open View in-place without
   reopening.
 
@@ -110,7 +125,10 @@ await runViewer({ viewer });
 Use `@ipab/viewer-sdk/view` in self-contained HTML views to connect to the host,
 subscribe to live `session_state` updates (including `load_bundle` refreshes),
 and mount citation-based selection (`mountViewerSelection`) so humans can pick
-elements as `[1]`, `[2]` and reference them directly in chat.
+elements as `[1]`, `[2]` and reference them directly in chat. The floating
+Citations dock is draggable within the viewport by default
+(`draggable?: boolean`, default `true`) via either the floating button or the
+panel header.
 
 ```ts
 import { bootViewer, mountViewerSelection } from "@ipab/viewer-sdk/view";
@@ -140,10 +158,26 @@ function render(model: DocModel): void {
 render(runtime.current.model);
 
 const selection = mountViewerSelection(runtime, {
-  strategy: { type: "dom", root },
+  strategy: {
+    type: "dom",
+    root,
+    // Optional: reveal or navigate to unmounted/hidden targets (e.g. slides,
+    // multi-page wikis, tabs) before DOM resolution, scrolling, and pulsing.
+    onFocusTarget(locator, { scroll }) {
+      // e.g. await openPageForLocator(locator, { scroll });
+    },
+    // Optional: syncDom() preserves unmounted DOM citations by default; supply
+    // isTargetValid to prune targets genuinely removed from the document.
+    isTargetValid(locator) {
+      return documentHasLocator(locator);
+    },
+  },
   position: "bottom-right",
   zIndex: { overlay: 1000, dock: 1001 },
 });
+
+// Optional: update declared non-persistent viewState from the View (syncs back to Agent & other Views).
+await runtime.setViewState({ activePage: "overview" });
 
 // Optional: highlight a sub-region of a DOM target (ratio 0..1 or px).
 selection.addTarget({
@@ -167,6 +201,8 @@ runtime.subscribe((state) => {
 | `save`               | `["model"]`        | Registered only when `!session.readOnly`                                                                |
 | `load_bundle`        | `["model"]`        | In-place live sync to a new Bundle CID (`force?: boolean` required when unsaved edits or a draft exist) |
 | `set_citations`      | `["model"]`        | Patch citations (`citations?: []`), panel (`panelOpen`), `picking`, `focus` (locator or ref), `scroll`  |
+| `get_view_state`     | `["model", "app"]` | `readOnlyHint: true`; registered only when `viewer.viewState` is declared                               |
+| `set_view_state`     | `["model", "app"]` | Updates non-dirty `viewState` (schema exposed under `state`); registered only when `viewState` declared |
 | `restore_draft`      | `["model"]`        | Registered only when `!session.readOnly && pendingDraft !== null`                                       |
 | `discard_draft`      | `["model"]`        | Registered only when `pendingDraft !== null`                                                            |
 | `session_state`      | `["app"]`          | `readOnlyHint: true`; returns `{ model, meta }`                                                         |

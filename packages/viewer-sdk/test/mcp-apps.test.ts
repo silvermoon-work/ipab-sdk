@@ -816,6 +816,197 @@ describe("createViewerMcpServer", { tags: ["unit"] }, () => {
         },
       });
       expect(invalidRegionRes.isError).toBe(true);
+
+      // Without declared viewState, get_view_state and set_view_state are NOT registered
+      const listed = await client.listTools();
+      const toolNames = new Set(listed.tools.map((t) => t.name));
+      expect(toolNames.has("get_view_state")).toBe(false);
+      expect(toolNames.has("set_view_state")).toBe(false);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  it("registers get_view_state and set_view_state with Zod JSON Schema in both read-only and editable sessions", async () => {
+    const ViewStateSchema = z
+      .object({
+        page: z.string().min(1),
+        sidebarOpen: z.boolean(),
+      })
+      .strict();
+
+    for (const writable of [false, true]) {
+      const codec: ViewerCodec<Note> = {
+        type: noteType,
+        load: () => ({ title: "Wiki" }),
+        ...(writable
+          ? {
+              save: (model, { bundle }) => ({
+                [bundle.manifest.entry]: toBytes(model),
+              }),
+            }
+          : {}),
+      };
+      const viewer = defineViewer({
+        name: `vs-viewer-${String(writable)}`,
+        version: "1.0.0",
+        model: NoteModel,
+        codecs: [codec],
+        viewState: {
+          schema: ViewStateSchema,
+          initial: { page: "index", sidebarOpen: true },
+          description: "Tracks the active wiki page and sidebar visibility.",
+        },
+      });
+      const bundleA = await makeBundle(CID_A, { title: "Wiki" });
+      const session = await createViewerSession({
+        viewer,
+        bundleCid: CID_A,
+        storage: {
+          open: () => Promise.resolve(bundleA),
+          save: () => Promise.resolve(CID_A),
+          submit: () => Promise.resolve(),
+        },
+      });
+      const server = createViewerMcpServer(viewer, session);
+      const [clientTransport, serverTransport] =
+        InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "test-client", version: "1.0.0" });
+      await Promise.all([
+        server.connect(serverTransport),
+        client.connect(clientTransport),
+      ]);
+
+      try {
+        const listed = await client.listTools();
+        const byName = new Map(listed.tools.map((t) => [t.name, t]));
+        const getTool = byName.get("get_view_state");
+        const setTool = byName.get("set_view_state");
+        expect(getTool).toBeDefined();
+        expect(setTool).toBeDefined();
+        expect(getVisibility(getTool!)).toEqual(["model", "app"]);
+        expect(getVisibility(setTool!)).toEqual(["model", "app"]);
+        expect(getTool!.annotations?.readOnlyHint).toBe(true);
+        expect(getTool!.description).toContain(
+          "Tracks the active wiki page and sidebar visibility.",
+        );
+        expect(setTool!.description).toContain(
+          "Tracks the active wiki page and sidebar visibility.",
+        );
+
+        // Full Zod JSON Schema exposed under `state`
+        const stateSchema = (
+          setTool!.inputSchema.properties as Record<
+            string,
+            {
+              readonly type?: string;
+              readonly properties?: Record<string, unknown>;
+            }
+          >
+        )["state"];
+        expect(stateSchema?.type).toBe("object");
+        expect(stateSchema?.properties).toHaveProperty("page");
+        expect(stateSchema?.properties).toHaveProperty("sidebarOpen");
+
+        const initialGet = await client.callTool({
+          name: "get_view_state",
+          arguments: {},
+        });
+        expect(initialGet.structuredContent).toEqual({
+          viewState: { page: "index", sidebarOpen: true },
+          viewStateSeq: 0,
+          revision: 0,
+          bundleCid: CID_A,
+        });
+
+        const updatedSet = await client.callTool({
+          name: "set_view_state",
+          arguments: { state: { page: "architecture", sidebarOpen: false } },
+        });
+        expect(updatedSet.isError).toBe(false);
+        expect(updatedSet.structuredContent).toEqual({
+          viewState: { page: "architecture", sidebarOpen: false },
+          viewStateSeq: 1,
+          revision: 0,
+          bundleCid: CID_A,
+        });
+
+        const afterGet = await client.callTool({
+          name: "get_view_state",
+          arguments: {},
+        });
+        expect(afterGet.structuredContent).toEqual({
+          viewState: { page: "architecture", sidebarOpen: false },
+          viewStateSeq: 1,
+          revision: 0,
+          bundleCid: CID_A,
+        });
+
+        // Invalid state returns isError: true
+        const badSet = await client.callTool({
+          name: "set_view_state",
+          arguments: { state: { page: "", sidebarOpen: false } },
+        });
+        expect(badSet.isError).toBe(true);
+      } finally {
+        await Promise.all([client.close(), server.close()]);
+      }
+    }
+
+    // Non-Zod custom SchemaParser without description also registers cleanly
+    const customParserViewer = defineViewer({
+      name: "custom-parser-vs",
+      version: "1.0.0",
+      model: NoteModel,
+      codecs: [{ type: noteType, load: () => ({ title: "Custom" }) }],
+      viewState: {
+        schema: {
+          parse(value: unknown) {
+            if (typeof value !== "string" || value.length === 0) {
+              throw new Error("Expected non-empty string");
+            }
+            return value;
+          },
+        },
+        initial: "tab-1",
+      },
+    });
+    const bundleA = await makeBundle(CID_A, { title: "Custom" });
+    const session = await createViewerSession({
+      viewer: customParserViewer,
+      bundleCid: CID_A,
+      storage: {
+        open: () => Promise.resolve(bundleA),
+        save: () => Promise.resolve(CID_A),
+        submit: () => Promise.resolve(),
+      },
+    });
+    const server = createViewerMcpServer(customParserViewer, session);
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+    try {
+      const okRes = await client.callTool({
+        name: "set_view_state",
+        arguments: { state: "tab-2" },
+      });
+      expect(okRes.isError).toBe(false);
+      expect(okRes.structuredContent).toEqual({
+        viewState: "tab-2",
+        viewStateSeq: 1,
+        revision: 0,
+        bundleCid: CID_A,
+      });
+
+      const errRes = await client.callTool({
+        name: "set_view_state",
+        arguments: { state: "" },
+      });
+      expect(errRes.isError).toBe(true);
     } finally {
       await Promise.all([client.close(), server.close()]);
     }

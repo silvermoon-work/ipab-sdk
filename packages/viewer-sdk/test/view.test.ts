@@ -161,6 +161,7 @@ describe("@ipab/viewer-sdk/view & bootViewer", { tags: ["unit"] }, () => {
       | "sendMessage"
       | "createEmbeddedSessionHostBridge"
       | "query"
+      | "setViewState"
       | "close"
     >();
 
@@ -1147,5 +1148,140 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
     expect(updates).toHaveLength(3);
 
     sub.unsubscribe();
+  });
+
+  it("supports runtime.setViewState and tracks viewStateSeq across live updates and fallback polling", async () => {
+    // 1. bootViewer + runtime.setViewState
+    {
+      const harness = setupHostHarness();
+      let runtime!: ViewerRuntime<{ readonly title: string }>;
+      const observed: ViewerSessionState<{ readonly title: string }>[] = [];
+      const booting = bootViewer<{ readonly title: string }>({
+        appInfo: { name: "vs-view", version: "1.0.0" },
+        container: { textContent: null },
+        mount: (_c, rt) => {
+          runtime = rt;
+          return rt.subscribe((s) => observed.push(s));
+        },
+      });
+      respondInit(harness);
+      await flushMicrotasks();
+      respondTool(harness, {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: {
+          model: { title: "Wiki" },
+          meta: makeMeta({ viewState: { page: "home" }, viewStateSeq: 0 }),
+        },
+      });
+      const handle = await booting;
+
+      // Rejects non-JSON values immediately
+      await expect(runtime.setViewState({ bad: Number.NaN })).rejects.toThrow(
+        /acyclic plain JSON data/,
+      );
+
+      // Calls set_view_state then refreshes session_state
+      const updating = runtime.setViewState({ page: "guide" });
+      await flushMicrotasks();
+      const setReq = respondTool(harness, {
+        isError: false,
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: {
+          viewState: { page: "guide" },
+          viewStateSeq: 1,
+          revision: 1,
+          bundleCid: "bafy-bundle-1",
+        },
+      });
+      expect(
+        (
+          setReq["params"] as {
+            readonly name: string;
+            readonly arguments: unknown;
+          }
+        ).name,
+      ).toBe("set_view_state");
+      expect(
+        (setReq["params"] as { readonly arguments: unknown }).arguments,
+      ).toEqual({ state: { page: "guide" } });
+
+      await flushMicrotasks();
+      respondTool(harness, {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: {
+          model: { title: "Wiki" },
+          meta: makeMeta({ viewState: { page: "guide" }, viewStateSeq: 1 }),
+        },
+      });
+
+      const nextState = await updating;
+      expect(nextState.meta.viewState).toEqual({ page: "guide" });
+      expect(nextState.meta.viewStateSeq).toBe(1);
+      expect(runtime.current.meta.viewState).toEqual({ page: "guide" });
+      expect(observed).toHaveLength(1);
+
+      // Error from set_view_state tool throws
+      const failing = runtime.setViewState({ page: "" });
+      await flushMicrotasks();
+      respondTool(harness, {
+        isError: true,
+        content: [{ type: "text", text: "Invalid viewState" }],
+      });
+      await expect(failing).rejects.toThrow("Invalid viewState");
+
+      handle.dispose();
+    }
+
+    // 2. subscribeViewerSessionUpdates tracks viewStateSeq
+    {
+      vi.useFakeTimers();
+      let viewStateSeq = 0;
+      const callTool = vi.fn(() =>
+        Promise.resolve({
+          content: [{ type: "text" as const, text: "ok" }],
+          structuredContent: {
+            model: { rev: 1 },
+            meta: makeMeta({
+              revision: 1,
+              viewState: { page: `p-${String(viewStateSeq)}` },
+              viewStateSeq,
+            }),
+          },
+        }),
+      );
+      const updates: unknown[] = [];
+      const sub = subscribeViewerSessionUpdates(
+        { callTool, closed: false },
+        {
+          initialRevision: 1,
+          initialTargetBaseCid: "bafy-base-1",
+          initialConfirmedCid: "bafy-confirmed-1",
+          initialDirty: false,
+          initialPendingDraftCid: null,
+          initialBundleCid: "bafy-bundle-1",
+          initialCitationsSeq: null,
+          initialViewStateSeq: 0,
+          fallbackPollIntervalMs: 500,
+          onRemoteUpdate: (state) => updates.push(state),
+        },
+      );
+
+      // Unchanged viewStateSeq skips fallback poll delivery
+      await vi.advanceTimersByTimeAsync(500);
+      expect(updates).toHaveLength(0);
+
+      // Advancing viewStateSeq delivers on fallback poll even with unchanged revision
+      viewStateSeq = 1;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(updates).toHaveLength(1);
+
+      // syncState updates known viewStateSeq
+      sub.syncState({ viewStateSeq: 2 });
+      viewStateSeq = 2;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(updates).toHaveLength(1);
+
+      sub.unsubscribe();
+    }
   });
 });

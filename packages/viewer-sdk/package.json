@@ -1,6 +1,6 @@
 {
   "name": "@ipab/viewer-sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": false,
   "description": "Layer 2 IPAB Viewer SDK: read-only human viewing, structured pointing/selection feedback, and Agent-driven editing with live session sync.",
   "type": "module",

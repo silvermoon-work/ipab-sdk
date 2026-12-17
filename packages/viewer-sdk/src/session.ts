@@ -37,6 +37,7 @@ import {
 import {
   cloneToolArguments,
   cloneToolResult,
+  cloneToolValue,
   operatorEnvelope,
 } from "./tool-data.js";
 
@@ -215,6 +216,7 @@ export interface ViewerSession<Model = unknown> {
   readonly target: ViewerTargetInfo | null;
   readonly pendingDraft: ViewerPendingDraft | null;
   readonly model: Model;
+  readonly viewState: unknown;
   readonly revision: number;
   readonly confirmedCid: string;
   readonly dirty: boolean;
@@ -237,6 +239,8 @@ export interface ViewerSession<Model = unknown> {
     bundleCid: string,
     options?: ViewerLoadBundleOptions,
   ): Promise<ViewerSessionState<Model>>;
+  /** Update the non-persistent view-level state without bumping revision, dirty state, or confirmedCid. */
+  setViewState(next: unknown): ViewerSessionState<Model>;
   /** Push an Agent-driven citations/panel directive to the open View without bumping revision or dirty state. */
   setCitations(options: SetViewerCitationsOptions): ViewerSessionState<Model>;
   subscribe(listener: (state: ViewerSessionState<Model>) => void): () => void;
@@ -359,6 +363,29 @@ export async function createViewerSession<Model>(
     ? Object.freeze({ ...initialDraft })
     : null;
 
+  function computeInitialViewState(
+    targetModel: Model,
+    targetBundle: ViewerBundleReader,
+  ): unknown {
+    if (!viewer.viewState) return undefined;
+    const rawInitial: unknown =
+      typeof viewer.viewState.initial === "function"
+        ? (
+            viewer.viewState.initial as (
+              m: Readonly<Model>,
+              b: ViewerBundleReader,
+            ) => unknown
+          )(structuredClone(targetModel), targetBundle)
+        : structuredClone(viewer.viewState.initial);
+    return structuredClone(viewer.viewState.schema.parse(rawInitial));
+  }
+
+  const hasViewState = viewer.viewState !== undefined;
+  let currentViewState: unknown = hasViewState
+    ? computeInitialViewState(model, currentBundle)
+    : undefined;
+  let viewStateSeq = 0;
+
   let originalModel = structuredClone(model);
   let confirmedModel = structuredClone(model);
   let confirmedCid = currentBundle.cid;
@@ -469,6 +496,9 @@ export async function createViewerSession<Model>(
       target: currentTarget(),
       pendingDraft: currentPendingDraft,
       citations: cloneCitationsDirective(currentCitations),
+      ...(hasViewState
+        ? { viewState: structuredClone(currentViewState), viewStateSeq }
+        : {}),
     });
   }
 
@@ -1049,6 +1079,9 @@ export async function createViewerSession<Model>(
     get model() {
       return structuredClone(model);
     },
+    get viewState() {
+      return hasViewState ? structuredClone(currentViewState) : undefined;
+    },
     get revision() {
       return revision;
     },
@@ -1194,6 +1227,9 @@ export async function createViewerSession<Model>(
           viewer.model.parse(await nextCodec.load(nextBundle, { signal: sig })),
         );
         sig.throwIfAborted();
+        const nextViewState = hasViewState
+          ? computeInitialViewState(nextModel, nextBundle)
+          : undefined;
 
         currentBundle = nextBundle;
         currentActualType = nextActualType;
@@ -1204,12 +1240,30 @@ export async function createViewerSession<Model>(
         confirmedCid = bundleCid;
         currentPendingDraft = null;
         currentCitations = null;
+        if (hasViewState) {
+          currentViewState = nextViewState;
+          viewStateSeq += 1;
+        }
         stagedDraft = undefined;
         revision++;
         publish();
         void scheduleReport();
         return state();
       });
+    },
+    setViewState(next) {
+      assertOpen();
+      if (!viewer.viewState) {
+        throw new Error("Viewer does not declare viewState");
+      }
+      const parsed: unknown = structuredClone(
+        viewer.viewState.schema.parse(cloneToolValue(next)),
+      );
+      currentViewState = parsed;
+      viewStateSeq += 1;
+      publish();
+      void scheduleReport();
+      return state();
     },
     setCitations(request) {
       assertOpen();

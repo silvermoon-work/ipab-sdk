@@ -128,6 +128,7 @@ export function createAppAssetReader(
  * - Registers `save` (`visibility: ["model"]` ONLY) when `!session.readOnly`
  * - Registers `load_bundle` (`visibility: ["model"]` ONLY) for in-place live sync
  * - Registers `set_citations` (`visibility: ["model"]` ONLY) for Agent-driven citations and panel control
+ * - Registers `get_view_state` / `set_view_state` (`visibility: ["model", "app"]`) when `viewer.viewState` is declared
  * - Registers `session_state`, `close`, and `session_suspend` (`visibility: ["app"]`)
  * - Registers `restore_draft` / `discard_draft` (`visibility: ["model"]` ONLY) when `session.pendingDraft !== null`
  */
@@ -314,6 +315,65 @@ export function createViewerMcpServer<Model>(
       }
     },
   });
+
+  if (viewer.viewState !== undefined) {
+    const viewStateDecl = viewer.viewState;
+    const setViewStateInputSchema =
+      viewStateDecl.schema instanceof z.ZodType
+        ? z.object({ state: viewStateDecl.schema }).strict()
+        : z.object({ state: z.unknown() }).strict();
+
+    tools.push({
+      name: "get_view_state",
+      description: viewStateDecl.description
+        ? `Read the current view-level state (non-persistent; does not affect document revision or dirty state). ${viewStateDecl.description}`
+        : "Read the current view-level state (non-persistent; does not affect document revision or dirty state).",
+      inputSchema: emptyInputSchema,
+      visibility: ["model", "app"],
+      annotations: { readOnlyHint: true },
+      handler: () => {
+        const current = session.state();
+        const payload: Record<string, unknown> = {
+          viewState: current.meta.viewState,
+          viewStateSeq: current.meta.viewStateSeq ?? 0,
+          revision: current.meta.revision,
+          bundleCid: current.meta.bundle.cid,
+        };
+        return {
+          content: [{ type: "text", text: JSON.stringify(payload) }],
+          structuredContent: payload,
+        };
+      },
+    });
+
+    tools.push({
+      name: "set_view_state",
+      description: viewStateDecl.description
+        ? `Update the view-level state (non-persistent; does not change document revision, dirty state, or confirmedCid) and sync all open Views. ${viewStateDecl.description}`
+        : "Update the view-level state (non-persistent; does not change document revision, dirty state, or confirmedCid) and sync all open Views.",
+      inputSchema: setViewStateInputSchema,
+      visibility: ["model", "app"],
+      handler: (input) => {
+        try {
+          const parsed = setViewStateInputSchema.parse(input);
+          const next = session.setViewState(parsed.state);
+          const payload: Record<string, unknown> = {
+            viewState: next.meta.viewState,
+            viewStateSeq: next.meta.viewStateSeq ?? 0,
+            revision: next.meta.revision,
+            bundleCid: next.meta.bundle.cid,
+          };
+          return {
+            isError: false,
+            content: [{ type: "text", text: JSON.stringify(payload) }],
+            structuredContent: payload,
+          };
+        } catch (error) {
+          return formatErrorResult(error);
+        }
+      },
+    });
+  }
 
   tools.push({
     name: "session_state",

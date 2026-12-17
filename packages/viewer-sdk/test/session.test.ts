@@ -1740,4 +1740,187 @@ describe("createViewerSession", { tags: ["unit"] }, () => {
     );
     expect(reports.length).toBeGreaterThanOrEqual(4);
   });
+
+  it("reserves get_view_state/set_view_state and supports non-dirty viewState initialization, updates, and loadBundle reset", async () => {
+    for (const reserved of ["get_view_state", "set_view_state"] as const) {
+      expect(() =>
+        defineViewer({
+          name: `reserved-${reserved}-q`,
+          version: "1.0.0",
+          model: DocModel,
+          codecs: [makeWritableCodec()],
+          queries: {
+            [reserved]: {
+              description: "collides",
+              input: z.object({}).strict(),
+              execute: () => ({ content: [] }),
+            },
+          },
+        }),
+      ).toThrow(/reserved by viewer-sdk/);
+
+      expect(() =>
+        defineViewer({
+          name: `reserved-${reserved}-op`,
+          version: "1.0.0",
+          model: DocModel,
+          codecs: [makeWritableCodec()],
+          operators: {
+            [reserved]: {
+              description: "collides",
+              input: z.object({}).strict(),
+              apply: (prev) => ({ model: prev }),
+            },
+          },
+        }),
+      ).toThrow(/reserved by viewer-sdk/);
+    }
+
+    const bundleA = await makeBundleReader({
+      cid: CID_A,
+      type: jsonType,
+      files: { "doc.json": toBytes({ title: "Alpha", count: 1 }) },
+    });
+    const bundleB = await makeBundleReader({
+      cid: CID_B,
+      type: jsonType,
+      files: { "doc.json": toBytes({ title: "Beta", count: 2 }) },
+    });
+
+    // 1. Viewer without viewState: meta omits viewState/viewStateSeq and setViewState throws
+    const noVsViewer = defineViewer({
+      name: "no-viewstate-viewer",
+      version: "1.0.0",
+      model: DocModel,
+      codecs: [makeWritableCodec()],
+    });
+    const noVsSession = await createViewerSession({
+      viewer: noVsViewer,
+      bundleCid: CID_A,
+      storage: {
+        open: () => Promise.resolve(bundleA),
+        save: () => Promise.resolve(CID_A),
+        submit: () => Promise.resolve(),
+      },
+    });
+    expect(noVsSession.viewState).toBeUndefined();
+    expect(noVsSession.state().meta.viewState).toBeUndefined();
+    expect(noVsSession.state().meta.viewStateSeq).toBeUndefined();
+    expect(() => noVsSession.setViewState({ page: 1 })).toThrow(
+      /does not declare viewState/,
+    );
+    await noVsSession.close();
+
+    // 2. Static initial viewState
+    const ViewStateSchema = z
+      .object({
+        activePage: z.string().min(1),
+        zoom: z.number().positive(),
+      })
+      .strict();
+    const staticViewer = defineViewer({
+      name: "static-viewstate-viewer",
+      version: "1.0.0",
+      model: DocModel,
+      codecs: [makeWritableCodec()],
+      viewState: {
+        schema: ViewStateSchema,
+        initial: { activePage: "home", zoom: 1 },
+        description: "Controls active page and zoom level.",
+      },
+    });
+    const staticSession = await createViewerSession({
+      viewer: staticViewer,
+      bundleCid: CID_A,
+      storage: {
+        open: () => Promise.resolve(bundleA),
+        save: () => Promise.resolve(CID_A),
+        submit: () => Promise.resolve(),
+      },
+    });
+    expect(staticSession.viewState).toEqual({ activePage: "home", zoom: 1 });
+    expect(staticSession.state().meta.viewStateSeq).toBe(0);
+    await staticSession.close();
+
+    // 3. Factory initial viewState + setViewState + loadBundle reset
+    const reports: ViewerSessionReport[] = [];
+    const factoryViewer = defineViewer({
+      name: "factory-viewstate-viewer",
+      version: "1.0.0",
+      model: DocModel,
+      codecs: [makeWritableCodec()],
+      viewState: {
+        schema: ViewStateSchema,
+        initial: (model, bundle) => ({
+          activePage: `${model.title}:${bundle.cid.slice(-4)}`,
+          zoom: model.count,
+        }),
+      },
+    });
+    const factorySession = await createViewerSession({
+      viewer: factoryViewer,
+      bundleCid: CID_A,
+      readOnly: true,
+      storage: {
+        open: (cid) => Promise.resolve(cid === CID_A ? bundleA : bundleB),
+        save: () => Promise.resolve(CID_A),
+        submit: () => Promise.resolve(),
+        reportOpenSession: (r) => {
+          reports.push(r);
+          return Promise.resolve();
+        },
+      },
+    });
+
+    expect(factorySession.viewState).toEqual({
+      activePage: `Alpha:${CID_A.slice(-4)}`,
+      zoom: 1,
+    });
+    expect(factorySession.state().meta.viewStateSeq).toBe(0);
+    expect(factorySession.revision).toBe(0);
+    expect(factorySession.dirty).toBe(false);
+
+    const observed: ViewerSessionState<Doc>[] = [];
+    factorySession.subscribe((next) => observed.push(next));
+
+    const updated = factorySession.setViewState({
+      activePage: "details",
+      zoom: 1.5,
+    });
+    expect(updated.meta.viewState).toEqual({
+      activePage: "details",
+      zoom: 1.5,
+    });
+    expect(updated.meta.viewStateSeq).toBe(1);
+    expect(updated.meta.revision).toBe(0);
+    expect(updated.meta.dirty).toBe(false);
+    expect(updated.meta.confirmedCid).toBe(CID_A);
+    expect(factorySession.viewState).toEqual({
+      activePage: "details",
+      zoom: 1.5,
+    });
+    expect(observed).toHaveLength(1);
+
+    // Invalid viewState rejected by schema without mutating state
+    expect(() =>
+      factorySession.setViewState({ activePage: "", zoom: -1 }),
+    ).toThrow();
+    expect(factorySession.state().meta.viewStateSeq).toBe(1);
+
+    // loadBundle re-evaluates initial factory and increments viewStateSeq
+    const loaded = await factorySession.loadBundle(CID_B);
+    expect(loaded.meta.revision).toBe(1);
+    expect(loaded.meta.viewStateSeq).toBe(2);
+    expect(loaded.meta.viewState).toEqual({
+      activePage: `Beta:${CID_B.slice(-4)}`,
+      zoom: 2,
+    });
+
+    // Closing prohibits further setViewState
+    await factorySession.close();
+    expect(() =>
+      factorySession.setViewState({ activePage: "x", zoom: 1 }),
+    ).toThrow(/Viewer session is closed/);
+    expect(reports.length).toBeGreaterThanOrEqual(3);
+  });
 });

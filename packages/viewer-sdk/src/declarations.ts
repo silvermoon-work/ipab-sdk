@@ -158,6 +158,18 @@ export interface ViewerViewDeclaration {
   readonly entry: string;
 }
 
+/** Optional bidirectional, non-persistent view-level state declaration (does not affect document revision or dirty state). */
+export interface ViewerViewStateDeclaration<Model, ViewState = unknown> {
+  /** Runtime validator (and JSON Schema source when using Zod) for the view-level state. */
+  readonly schema: SchemaParser<ViewState>;
+  /** Initial view state value or factory derived from the loaded model/bundle (also re-evaluated on load_bundle). */
+  readonly initial:
+    | ViewState
+    | ((model: Readonly<Model>, bundle: ViewerBundleReader) => ViewState);
+  /** Optional human/Agent description of what this viewState controls (appended to MCP tool descriptions). */
+  readonly description?: string;
+}
+
 /** Unified Viewer definition supporting read-only viewing and optional Agent-only editing. */
 export interface ViewerDefinition<Model> {
   readonly name: string;
@@ -171,14 +183,17 @@ export interface ViewerDefinition<Model> {
     ViewerCodec<Model, ViewerFilePatch | ViewerSavePatch>,
     ...ViewerCodec<Model, ViewerFilePatch | ViewerSavePatch>[],
   ];
-  /** Read-only queries / projections (registered with readOnlyHint: true, visibility: ["model", "app"]). Reserved tool names (`session_state`, `save`, `load_bundle`, `set_citations`, `close`, `session_suspend`, `restore_draft`, `discard_draft`) throw at `defineViewer()` time. */
+  /** Read-only queries / projections (registered with readOnlyHint: true, visibility: ["model", "app"]). Reserved tool names (`session_state`, `save`, `load_bundle`, `set_citations`, `get_view_state`, `set_view_state`, `close`, `session_suspend`, `restore_draft`, `discard_draft`) throw at `defineViewer()` time. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   readonly queries?: Readonly<Record<string, ViewerQuery<Model, any>>>;
-  /** Write operators (serialized through the session queue; registered with visibility: ["model"] only when writable). Reserved tool names (`session_state`, `save`, `load_bundle`, `set_citations`, `close`, `session_suspend`, `restore_draft`, `discard_draft`) throw at `defineViewer()` time. */
+  /** Write operators (serialized through the session queue; registered with visibility: ["model"] only when writable). Reserved tool names (`session_state`, `save`, `load_bundle`, `set_citations`, `get_view_state`, `set_view_state`, `close`, `session_suspend`, `restore_draft`, `discard_draft`) throw at `defineViewer()` time. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   readonly operators?: Readonly<Record<string, ViewerOperator<Model, any>>>;
   /** Optional interactive views (omit for headless / agent-only viewers). */
   readonly views?: readonly ViewerViewDeclaration[];
+  /** Optional bidirectional, non-persistent view-level state synchronized between Agent and Views. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  readonly viewState?: ViewerViewStateDeclaration<Model, any>;
 }
 
 const RESERVED_TOOL_NAMES = new Set([
@@ -186,6 +201,8 @@ const RESERVED_TOOL_NAMES = new Set([
   "save",
   "load_bundle",
   "set_citations",
+  "get_view_state",
+  "set_view_state",
   "close",
   "session_suspend",
   "restore_draft",
@@ -320,6 +337,7 @@ export function defineViewer<
     never,
     never
   >,
+  ViewState = unknown,
 >(definition: {
   readonly name: string;
   readonly version: string;
@@ -342,6 +360,7 @@ export function defineViewer<
     >;
   };
   readonly views?: readonly ViewerViewDeclaration[];
+  readonly viewState?: ViewerViewStateDeclaration<NoInfer<Model>, ViewState>;
 }): ViewerDefinition<Model> {
   if (!definition.name.trim()) {
     throw new Error("Viewer name must not be empty");
@@ -404,6 +423,19 @@ export function defineViewer<
     }
   }
 
+  const frozenViewState = definition.viewState
+    ? Object.freeze({
+        schema: definition.viewState.schema,
+        initial:
+          typeof definition.viewState.initial === "function"
+            ? definition.viewState.initial
+            : structuredClone(definition.viewState.initial),
+        ...(definition.viewState.description !== undefined
+          ? { description: definition.viewState.description }
+          : {}),
+      })
+    : undefined;
+
   return Object.freeze({
     name: definition.name,
     version: definition.version,
@@ -417,6 +449,7 @@ export function defineViewer<
       ? { operators: Object.freeze(frozenOperators) }
       : {}),
     ...(definition.views ? { views: Object.freeze(frozenViews) } : {}),
+    ...(frozenViewState ? { viewState: frozenViewState } : {}),
   });
 }
 

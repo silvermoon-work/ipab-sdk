@@ -67,6 +67,11 @@ function validateData(value: unknown): void {
   }
 }
 
+export function cloneToolValue(value: unknown): unknown {
+  validateData(value);
+  return structuredClone(value);
+}
+
 export function cloneToolArguments(value: unknown): Record<string, unknown> {
   if (!isPlainObject(value))
     throw new Error("Tool arguments must be a plain JSON object");

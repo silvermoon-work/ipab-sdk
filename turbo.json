@@ -54,6 +54,10 @@
       "dependsOn": ["build"],
       "outputs": []
     },
+    "@ipab/viewer-sdk#lint-package": {
+      "dependsOn": ["build"],
+      "outputs": []
+    },
     "@ipab/web-app-sdk#lint-package": {
       "dependsOn": ["build"],
       "outputs": []

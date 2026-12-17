@@ -52,8 +52,11 @@ export type ViewerSelectionStrategy =
 export type ViewerSelectionPosition =
   "bottom-right" | "bottom-left" | "top-right" | "top-left";
 
+/** Custom z-index layers for the Shadow DOM selection UI (`overlay` for highlight boxes & `[N]` badges; `dock` for the floating FAB & Citations panel). */
 export interface ViewerSelectionZIndex {
+  /** Z-index for the highlight boxes and `[N]` ref badges overlay (defaults to `2147483646`). */
   readonly overlay?: number;
+  /** Z-index for the floating FAB and Citations panel dock (defaults to `2147483647`). */
   readonly dock?: number;
 }
 
@@ -405,6 +408,10 @@ function createStyles(
   border-radius: 8px;
   background: var(--ipab-sel-surface);
 }
+.item[data-focused="true"] {
+  border-color: var(--ipab-sel-accent);
+  background: var(--ipab-sel-accent-soft);
+}
 .item-copy {
   flex: 1 1 auto;
   min-width: 0;
@@ -504,11 +511,12 @@ function readCitationsDirective(
   const citations = (meta as { readonly citations?: unknown }).citations;
   if (citations === null || typeof citations !== "object") return null;
   const seq = (citations as { readonly seq?: unknown }).seq;
-  const items = (citations as { readonly items?: unknown }).items;
+  const rawCitations = (citations as { readonly citations?: unknown })
+    .citations;
   if (
     typeof seq !== "number" ||
     !Number.isFinite(seq) ||
-    !Array.isArray(items)
+    (rawCitations !== undefined && !Array.isArray(rawCitations))
   ) {
     return null;
   }
@@ -651,6 +659,12 @@ function isTargetSame(
   );
 }
 
+/**
+ * Mounts the Shadow DOM citations overlay, floating FAB, and Citations panel for a Viewer View.
+ *
+ * Same-bundle revision updates preserve surviving citations (pruning removed DOM nodes),
+ * while `load_bundle` to a new `bundle.cid` auto-clears stale citations.
+ */
 export function mountViewerSelection(
   runtime: ViewerSelectionRuntime,
   options: MountViewerSelectionOptions,
@@ -685,6 +699,7 @@ export function mountViewerSelection(
   let revision: number | null = readRevision(runtime.current);
   let bundleCid: string | null = readBundleCid(runtime.current);
   let items: ViewerSelectionItem[] = [];
+  let focusedLocator: string | null = null;
   let hoveredElement: Element | null = null;
   let pulseElement: Element | null = null;
   let pulseTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1089,12 +1104,22 @@ export function mountViewerSelection(
     }
   }
 
+  function updateFocusedRowAttributes(): void {
+    for (const [locator, entry] of itemRows) {
+      entry.row.setAttribute(
+        "data-focused",
+        String(locator === focusedLocator),
+      );
+    }
+  }
+
   function createItemRow(item: ViewerSelectionItem) {
     const tag = formatCitationTag(item.ref);
     const row = doc.createElement("div");
     row.className = "item";
     row.setAttribute("data-locator", item.locator);
     row.setAttribute("data-ref", String(item.ref));
+    row.setAttribute("data-focused", String(item.locator === focusedLocator));
 
     const copyBtn = doc.createElement("button");
     copyBtn.type = "button";
@@ -1143,6 +1168,8 @@ export function mountViewerSelection(
     focusBtn.title = labels.focusTarget;
     focusBtn.appendChild(createIcon(doc, ICONS.locate));
     focusBtn.addEventListener("click", () => {
+      focusedLocator = item.locator;
+      updateFocusedRowAttributes();
       focusTarget(item.locator);
     });
     rowActions.appendChild(focusBtn);
@@ -1227,6 +1254,10 @@ export function mountViewerSelection(
             entry.kindEl.hidden = true;
             entry.kindEl.textContent = "";
           }
+          entry.row.setAttribute(
+            "data-focused",
+            String(item.locator === focusedLocator),
+          );
         }
         const currentAtIndex = listEl.children[i];
         if (currentAtIndex !== entry.row) {
@@ -1238,7 +1269,10 @@ export function mountViewerSelection(
     renderOverlay();
   }
 
-  function focusTarget(locator: string): void {
+  function focusTarget(
+    locator: string,
+    focusOptions?: { readonly scroll?: boolean },
+  ): void {
     if (disposed) return;
     if (strategy.type === "custom") {
       strategy.onFocusTarget?.(locator);
@@ -1246,7 +1280,10 @@ export function mountViewerSelection(
     }
     const entry = queryDomTargets().get(locator);
     if (!entry) return;
-    if (typeof entry.element.scrollIntoView === "function") {
+    if (
+      focusOptions?.scroll !== false &&
+      typeof entry.element.scrollIntoView === "function"
+    ) {
       entry.element.scrollIntoView({ behavior: "smooth", block: "center" });
     }
     pulseElement = entry.element;
@@ -1392,6 +1429,9 @@ export function mountViewerSelection(
     const next = items.filter((item) => item.locator !== locator);
     if (next.length === items.length) return;
     items = next;
+    if (focusedLocator === locator) {
+      focusedLocator = null;
+    }
     if (items.length === 0) {
       nextRef = 1;
     }
@@ -1435,6 +1475,7 @@ export function mountViewerSelection(
   function clear(): void {
     if (isDisposed() || items.length === 0) return;
     items = [];
+    focusedLocator = null;
     nextRef = 1;
     notifySelectionsChanged();
     render();
@@ -1479,90 +1520,138 @@ export function mountViewerSelection(
     if (disposed || directive.seq <= lastDirectiveSeq) return;
     lastDirectiveSeq = directive.seq;
 
-    const domMap = strategy.type === "dom" ? queryDomTargets() : null;
-    const seenLocators = new Set<string>();
-    const deduped: ViewerCitationDirectiveItem[] = [];
-    for (const entry of directive.items) {
-      if (!entry.locator || seenLocators.has(entry.locator)) continue;
-      seenLocators.add(entry.locator);
-      deduped.push(entry);
-    }
-
-    const reservedRefs = new Set<number>();
-    for (const entry of deduped) {
-      if (
-        typeof entry.ref === "number" &&
-        Number.isInteger(entry.ref) &&
-        entry.ref > 0 &&
-        !reservedRefs.has(entry.ref)
-      ) {
-        reservedRefs.add(entry.ref);
+    const citationsChanged = directive.citations !== undefined;
+    if (directive.citations !== undefined) {
+      const domMap = strategy.type === "dom" ? queryDomTargets() : null;
+      const seenLocators = new Set<string>();
+      const deduped: ViewerCitationDirectiveItem[] = [];
+      for (const entry of directive.citations) {
+        if (!entry.locator || seenLocators.has(entry.locator)) continue;
+        seenLocators.add(entry.locator);
+        deduped.push(entry);
       }
-    }
 
-    const assignedRefs = new Set<number>();
-    let autoRef = 1;
-    function allocateRef(preferred?: number): number {
-      if (
-        typeof preferred === "number" &&
-        Number.isInteger(preferred) &&
-        preferred > 0 &&
-        !assignedRefs.has(preferred)
-      ) {
-        assignedRefs.add(preferred);
-        return preferred;
+      const reservedRefs = new Set<number>();
+      for (const entry of deduped) {
+        if (
+          typeof entry.ref === "number" &&
+          Number.isInteger(entry.ref) &&
+          entry.ref > 0 &&
+          !reservedRefs.has(entry.ref)
+        ) {
+          reservedRefs.add(entry.ref);
+        }
       }
-      while (assignedRefs.has(autoRef) || reservedRefs.has(autoRef)) {
+
+      const assignedRefs = new Set<number>();
+      let autoRef = 1;
+      function allocateRef(preferred?: number): number {
+        if (
+          typeof preferred === "number" &&
+          Number.isInteger(preferred) &&
+          preferred > 0 &&
+          !assignedRefs.has(preferred)
+        ) {
+          assignedRefs.add(preferred);
+          return preferred;
+        }
+        while (assignedRefs.has(autoRef) || reservedRefs.has(autoRef)) {
+          autoRef += 1;
+        }
+        const ref = autoRef;
+        assignedRefs.add(ref);
         autoRef += 1;
+        return ref;
       }
-      const ref = autoRef;
-      assignedRefs.add(ref);
-      autoRef += 1;
-      return ref;
+
+      const nextItems: ViewerSelectionItem[] = [];
+      for (const entry of deduped) {
+        const domTarget = domMap?.get(entry.locator)?.target;
+        const label = entry.label ?? domTarget?.label ?? entry.locator;
+        const kind = entry.kind ?? domTarget?.kind;
+        const excerpt = entry.excerpt ?? domTarget?.excerpt;
+        const region = entry.region ? cloneRegion(entry.region) : undefined;
+        const ref = allocateRef(entry.ref);
+        nextItems.push({
+          ref,
+          locator: entry.locator,
+          label,
+          ...(kind !== undefined ? { kind } : {}),
+          ...(excerpt !== undefined ? { excerpt } : {}),
+          ...(region !== undefined ? { region } : {}),
+        });
+      }
+
+      items = nextItems;
+      nextRef =
+        nextItems.length > 0
+          ? Math.max(...nextItems.map((item) => item.ref)) + 1
+          : 1;
+      if (
+        items.length === 0 ||
+        (focusedLocator !== null &&
+          !items.some((item) => item.locator === focusedLocator))
+      ) {
+        focusedLocator = null;
+      }
     }
 
-    const nextItems: ViewerSelectionItem[] = [];
-    for (const entry of deduped) {
-      const domTarget = domMap?.get(entry.locator)?.target;
-      const label = entry.label ?? domTarget?.label ?? entry.locator;
-      const kind = entry.kind ?? domTarget?.kind;
-      const excerpt = entry.excerpt ?? domTarget?.excerpt;
-      const region = entry.region ? cloneRegion(entry.region) : undefined;
-      const ref = allocateRef(entry.ref);
-      nextItems.push({
-        ref,
-        locator: entry.locator,
-        label,
-        ...(kind !== undefined ? { kind } : {}),
-        ...(excerpt !== undefined ? { excerpt } : {}),
-        ...(region !== undefined ? { region } : {}),
-      });
-    }
-
-    items = nextItems;
-    nextRef =
-      nextItems.length > 0
-        ? Math.max(...nextItems.map((item) => item.ref)) + 1
-        : 1;
-
-    if (directive.expanded !== undefined) {
-      expanded = directive.expanded;
-      if (!expanded && picking) {
+    let pickingChanged = false;
+    if (directive.panelOpen !== undefined) {
+      expanded = directive.panelOpen;
+      if (!expanded && directive.picking === undefined && picking) {
         picking = false;
         hoveredElement = null;
         updatePickingListeners();
-        strategy.onPickingChange?.(false);
+        pickingChanged = true;
       }
     }
 
-    notifySelectionsChanged();
-    render();
-    void syncModelContext(items.length === 0);
+    if (directive.picking !== undefined && directive.picking !== picking) {
+      picking = directive.picking;
+      if (!picking) {
+        hoveredElement = null;
+      }
+      updatePickingListeners();
+      pickingChanged = true;
+    }
 
-    if (typeof directive.focusLocator === "string") {
-      focusTarget(directive.focusLocator);
-    } else if (directive.focusLocator === undefined && nextItems.length > 0) {
-      focusTarget(nextItems[0]!.locator);
+    if (pickingChanged) {
+      strategy.onPickingChange?.(picking);
+    }
+
+    if (citationsChanged) {
+      notifySelectionsChanged();
+    }
+    render();
+    if (citationsChanged) {
+      void syncModelContext(items.length === 0);
+    }
+
+    let targetFocusLocator: string | null = null;
+    if (typeof directive.focus === "number") {
+      targetFocusLocator =
+        items.find((item) => item.ref === directive.focus)?.locator ?? null;
+    } else if (typeof directive.focus === "string") {
+      targetFocusLocator = directive.focus;
+    } else if (
+      directive.citations !== undefined &&
+      items.length > 0 &&
+      directive.scroll !== false
+    ) {
+      targetFocusLocator = items[0]!.locator;
+    }
+
+    if (targetFocusLocator !== null) {
+      focusedLocator = targetFocusLocator;
+      updateFocusedRowAttributes();
+      if (expanded) {
+        const rowEntry = itemRows.get(targetFocusLocator);
+        if (rowEntry && typeof rowEntry.row.scrollIntoView === "function") {
+          rowEntry.row.scrollIntoView({ block: "nearest" });
+        }
+      }
+      focusTarget(targetFocusLocator, { scroll: directive.scroll !== false });
     }
   }
 

@@ -112,17 +112,63 @@ subscribe to live `session_state` updates (including `load_bundle` refreshes),
 and mount citation-based selection (`mountViewerSelection`) so humans can pick
 elements as `[1]`, `[2]` and reference them directly in chat.
 
+```ts
+import { bootViewer, mountViewerSelection } from "@ipab/viewer-sdk/view";
+
+interface DocModel {
+  title: string;
+  paragraphs: string[];
+}
+
+const root = document.getElementById("app")!;
+const runtime = await bootViewer<DocModel>({
+  appInfo: { name: "my-doc-viewer", version: "1.0.0" },
+});
+
+function render(model: DocModel): void {
+  root.innerHTML = model.paragraphs
+    .map(
+      (text, idx) =>
+        `<p data-ipab-target="p:${String(idx + 1)}"
+            data-ipab-label="Paragraph ${String(idx + 1)}"
+            data-ipab-kind="paragraph"
+            data-ipab-excerpt="${text.slice(0, 80)}">${text}</p>`,
+    )
+    .join("");
+}
+
+render(runtime.current.model);
+
+const selection = mountViewerSelection(runtime, {
+  strategy: { type: "dom", root },
+  position: "bottom-right",
+  zIndex: { overlay: 1000, dock: 1001 },
+});
+
+// Optional: highlight a sub-region of a DOM target (ratio 0..1 or px).
+selection.addTarget({
+  locator: "p:1",
+  label: "Paragraph 1 (lead)",
+  region: { x: 0, y: 0, width: 0.5, height: 1, unit: "ratio" },
+});
+
+runtime.subscribe((state) => {
+  render(state.model);
+  selection.syncDom();
+});
+```
+
 ## Tool Visibility Matrix
 
-| Tool                 | Visibility         | Notes                                                             |
-| -------------------- | ------------------ | ----------------------------------------------------------------- |
-| Declared `queries`   | `["model", "app"]` | `readOnlyHint: true`                                              |
-| Declared `operators` | `["model"]`        | Registered only when `!session.readOnly`                          |
-| `save`               | `["model"]`        | Registered only when `!session.readOnly`                          |
-| `load_bundle`        | `["model"]`        | In-place live sync to a new Bundle CID                            |
-| `set_citations`      | `["model"]`        | Set or clear highlighted citations and panel expansion state      |
-| `restore_draft`      | `["model"]`        | Registered only when `!session.readOnly && pendingDraft !== null` |
-| `discard_draft`      | `["model"]`        | Registered only when `pendingDraft !== null`                      |
-| `session_state`      | `["app"]`          | `readOnlyHint: true`; returns `{ model, meta }`                   |
-| `close`              | `["app"]`          | Graceful close and `confirmedCid` submission                      |
-| `session_suspend`    | `["app"]`          | Internal host suspend hook                                        |
+| Tool                 | Visibility         | Notes                                                                                                   |
+| -------------------- | ------------------ | ------------------------------------------------------------------------------------------------------- |
+| Declared `queries`   | `["model", "app"]` | `readOnlyHint: true`                                                                                    |
+| Declared `operators` | `["model"]`        | Registered only when `!session.readOnly`                                                                |
+| `save`               | `["model"]`        | Registered only when `!session.readOnly`                                                                |
+| `load_bundle`        | `["model"]`        | In-place live sync to a new Bundle CID (`force?: boolean` required when unsaved edits or a draft exist) |
+| `set_citations`      | `["model"]`        | Patch citations (`citations?: []`), panel (`panelOpen`), `picking`, `focus` (locator or ref), `scroll`  |
+| `restore_draft`      | `["model"]`        | Registered only when `!session.readOnly && pendingDraft !== null`                                       |
+| `discard_draft`      | `["model"]`        | Registered only when `pendingDraft !== null`                                                            |
+| `session_state`      | `["app"]`          | `readOnlyHint: true`; returns `{ model, meta }`                                                         |
+| `close`              | `["app"]`          | Graceful close and `confirmedCid` submission                                                            |
+| `session_suspend`    | `["app"]`          | Internal host suspend hook                                                                              |

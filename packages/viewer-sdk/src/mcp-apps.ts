@@ -57,6 +57,7 @@ const saveInputSchema = z
 const loadBundleInputSchema = z
   .object({
     bundleCid: z.string().min(1),
+    force: z.boolean().optional(),
   })
   .strict();
 const setCitationsInputSchema = z
@@ -83,9 +84,12 @@ const setCitationsInputSchema = z
           })
           .strict(),
       )
-      .max(100),
-    expanded: z.boolean().optional(),
-    focusLocator: z.string().min(1).nullable().optional(),
+      .max(100)
+      .optional(),
+    panelOpen: z.boolean().optional(),
+    picking: z.boolean().optional(),
+    focus: z.union([z.string().min(1), z.number().int().positive()]).optional(),
+    scroll: z.boolean().optional(),
   })
   .strict();
 
@@ -222,16 +226,16 @@ export function createViewerMcpServer<Model>(
   tools.push({
     name: "load_bundle",
     description:
-      "Load a new Bundle CID into the active viewer session in place, updating the model and refreshing open Views without reopening.",
+      "Load a new Bundle CID into the active viewer session in place, updating the model and refreshing open Views without reopening. Rejects when unsaved edits or a pending draft exist unless force: true.",
     inputSchema: loadBundleInputSchema,
     visibility: ["model"],
     handler: async (input, context) => {
       try {
         const parsed = loadBundleInputSchema.parse(input);
-        const next = await session.loadBundle(
-          parsed.bundleCid,
-          context.signal ? { signal: context.signal } : {},
-        );
+        const next = await session.loadBundle(parsed.bundleCid, {
+          ...(parsed.force !== undefined ? { force: parsed.force } : {}),
+          ...(context.signal ? { signal: context.signal } : {}),
+        });
         const payload: Record<string, unknown> = {
           model: next.model,
           meta: next.meta,
@@ -255,13 +259,13 @@ export function createViewerMcpServer<Model>(
   tools.push({
     name: "set_citations",
     description:
-      "Set or clear highlighted citations ([1], [2], ...) in the open Viewer UI, optionally expanding or collapsing the Citations panel and scrolling to a target. Use this to restore historical citations or point out passages to the human.",
+      "Control highlighted citations ([1], [2], ...) and the Citations panel in the open Viewer UI without changing document revision or dirty state. All fields are optional (omitted fields stay unchanged; citations: [] clears all). Shape: { citations?: [{ locator, ref?, label?, kind?, excerpt?, region?: { x, y, width, height, unit?: 'ratio'|'px' } }], panelOpen?: boolean, picking?: boolean, focus?: string | number, scroll?: boolean }.",
     inputSchema: setCitationsInputSchema,
     visibility: ["model"],
     handler: (input) => {
       try {
         const parsed = setCitationsInputSchema.parse(input);
-        const items = parsed.citations.map((item) => ({
+        const citations = parsed.citations?.map((item) => ({
           locator: item.locator,
           ...(item.ref !== undefined ? { ref: item.ref } : {}),
           ...(item.label !== undefined ? { label: item.label } : {}),
@@ -282,19 +286,20 @@ export function createViewerMcpServer<Model>(
             : {}),
         }));
         const next = session.setCitations({
-          items,
-          ...(parsed.expanded !== undefined
-            ? { expanded: parsed.expanded }
+          ...(citations !== undefined ? { citations } : {}),
+          ...(parsed.panelOpen !== undefined
+            ? { panelOpen: parsed.panelOpen }
             : {}),
-          ...(parsed.focusLocator !== undefined
-            ? { focusLocator: parsed.focusLocator }
-            : {}),
+          ...(parsed.picking !== undefined ? { picking: parsed.picking } : {}),
+          ...(parsed.focus !== undefined ? { focus: parsed.focus } : {}),
+          ...(parsed.scroll !== undefined ? { scroll: parsed.scroll } : {}),
         });
-        const count = parsed.citations.length;
         const text =
-          count === 0
-            ? "Cleared viewer citations"
-            : `Updated viewer citations (${String(count)} item${count === 1 ? "" : "s"})`;
+          citations === undefined
+            ? "Updated viewer citations panel state"
+            : citations.length === 0
+              ? "Cleared viewer citations"
+              : `Updated viewer citations (${String(citations.length)} item${citations.length === 1 ? "" : "s"})`;
         return {
           isError: false,
           content: [{ type: "text", text }],

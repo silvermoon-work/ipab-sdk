@@ -251,10 +251,20 @@ describe("createViewerMcpServer", { tags: ["unit"] }, () => {
         (stateRes.structuredContent as { meta: { dirty: boolean } }).meta.dirty,
       ).toBe(true);
 
-      // End-to-end load_bundle via MCP client
-      const loadRes = await client.callTool({
+      // End-to-end load_bundle rejects while dirty without force: true
+      const dirtyLoadRes = await client.callTool({
         name: "load_bundle",
         arguments: { bundleCid: CID_B },
+      });
+      expect(dirtyLoadRes.isError).toBe(true);
+      expect(
+        (dirtyLoadRes.content as [{ type: string; text: string }])[0].text,
+      ).toContain("force: true");
+
+      // End-to-end load_bundle via MCP client with force: true
+      const loadRes = await client.callTool({
+        name: "load_bundle",
+        arguments: { bundleCid: CID_B, force: true },
       });
       expect(loadRes.isError).toBe(false);
       expect(
@@ -684,8 +694,10 @@ describe("createViewerMcpServer", { tags: ["unit"] }, () => {
               region: { x: 10, y: 20, width: 80, height: 40, unit: "px" },
             },
           ],
-          expanded: true,
-          focusLocator: "sec-2",
+          panelOpen: true,
+          picking: true,
+          focus: "sec-2",
+          scroll: false,
         },
       });
       expect(setRes.isError).toBe(false);
@@ -695,7 +707,7 @@ describe("createViewerMcpServer", { tags: ["unit"] }, () => {
       expect(setRes.structuredContent).toEqual({
         citations: {
           seq: 1,
-          items: [
+          citations: [
             {
               locator: "sec-1",
               ref: 1,
@@ -709,8 +721,31 @@ describe("createViewerMcpServer", { tags: ["unit"] }, () => {
               region: { x: 10, y: 20, width: 80, height: 40, unit: "px" },
             },
           ],
-          expanded: true,
-          focusLocator: "sec-2",
+          panelOpen: true,
+          picking: true,
+          focus: "sec-2",
+          scroll: false,
+        },
+        revision: 0,
+        bundleCid: CID_A,
+      });
+
+      const patchRes = await client.callTool({
+        name: "set_citations",
+        arguments: {
+          panelOpen: true,
+          focus: 1,
+        },
+      });
+      expect(patchRes.isError).toBe(false);
+      expect((patchRes.content as [{ text: string }])[0].text).toContain(
+        "panel state",
+      );
+      expect(patchRes.structuredContent).toEqual({
+        citations: {
+          seq: 2,
+          panelOpen: true,
+          focus: 1,
         },
         revision: 0,
         bundleCid: CID_A,
@@ -731,8 +766,8 @@ describe("createViewerMcpServer", { tags: ["unit"] }, () => {
         name: "set_citations",
         arguments: {
           citations: [],
-          expanded: false,
-          focusLocator: null,
+          panelOpen: false,
+          picking: false,
         },
       });
       expect(clearRes.isError).toBe(false);
@@ -750,14 +785,19 @@ describe("createViewerMcpServer", { tags: ["unit"] }, () => {
             meta: {
               revision: number;
               dirty: boolean;
-              citations: { seq: number; items: unknown[] };
+              citations: { seq: number; citations?: unknown[] };
             };
           }
         ).meta,
       ).toMatchObject({
         revision: 0,
         dirty: false,
-        citations: { seq: 3, items: [], expanded: false, focusLocator: null },
+        citations: {
+          seq: 4,
+          citations: [],
+          panelOpen: false,
+          picking: false,
+        },
       });
 
       // Invalid payload returns isError: true

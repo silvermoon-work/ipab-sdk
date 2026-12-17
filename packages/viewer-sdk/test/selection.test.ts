@@ -864,7 +864,7 @@ describe("mountViewerSelection (Custom strategy)", { tags: ["unit"] }, () => {
 });
 
 describe("Agent-driven citations directives", { tags: ["unit"] }, () => {
-  it("applies meta.citations on mount and live updates with DOM enrichment, explicit refs, panel control, and focus/scroll", () => {
+  it("applies meta.citations on mount and live patch updates with DOM enrichment, explicit refs, panel/picking control, focus by locator & ref, and scroll control", () => {
     const root = document.createElement("div");
     root.innerHTML = `
       <section data-ipab-target="sec-1" data-ipab-label="Section One" data-ipab-kind="section" data-ipab-excerpt="First section text"></section>
@@ -887,15 +887,17 @@ describe("Agent-driven citations directives", { tags: ["unit"] }, () => {
         readonly bundle: { readonly cid: string };
         readonly citations: {
           readonly seq: number;
-          readonly items: readonly {
+          readonly citations?: readonly {
             readonly locator: string;
             readonly ref?: number;
             readonly label?: string;
             readonly kind?: string;
             readonly excerpt?: string;
           }[];
-          readonly expanded?: boolean;
-          readonly focusLocator?: string | null;
+          readonly panelOpen?: boolean;
+          readonly picking?: boolean;
+          readonly focus?: string | number;
+          readonly scroll?: boolean;
         } | null;
       };
     } = {
@@ -904,13 +906,13 @@ describe("Agent-driven citations directives", { tags: ["unit"] }, () => {
         bundle: { cid: "bafy-cit" },
         citations: {
           seq: 1,
-          items: [
+          citations: [
             { locator: "sec-1" },
             { locator: "p-2", ref: 5, label: "Custom P2" },
             { locator: "p-2", label: "Duplicate Ignored" },
             { locator: "missing-node", ref: 5 },
           ],
-          expanded: true,
+          panelOpen: true,
         },
       },
     };
@@ -968,9 +970,20 @@ describe("Agent-driven citations directives", { tags: ["unit"] }, () => {
         label: "missing-node",
       },
     ]);
-    // Default focusLocator (undefined) scrolled to first item
+    // Default focus (undefined, scroll !== false) scrolled to first item and marked row focused
     expect(scrollSec1).toHaveBeenCalledTimes(1);
     expect(scrollP2).not.toHaveBeenCalled();
+    const shadow = getShadow();
+    expect(
+      shadow
+        .querySelector('[data-locator="sec-1"]')
+        ?.getAttribute("data-focused"),
+    ).toBe("true");
+    expect(
+      shadow
+        .querySelector('[data-locator="p-2"]')
+        ?.getAttribute("data-focused"),
+    ).toBe("false");
 
     // Next manual target gets ref = max(refs) + 1 = 6
     controller.addTarget({ locator: "manual", label: "Manual" });
@@ -979,44 +992,75 @@ describe("Agent-driven citations directives", { tags: ["unit"] }, () => {
     ).toBe(6);
 
     // Stale seq <= 1 is ignored (does not clear or collapse; syncDom keeps live DOM targets)
-    emit({ seq: 1, items: [], expanded: false });
+    emit({ seq: 1, citations: [], panelOpen: false });
     expect(controller.getSnapshot().expanded).toBe(true);
     expect(controller.getSnapshot().items.map((i) => i.locator)).toEqual([
       "sec-1",
       "p-2",
     ]);
 
-    // Live update with explicit focusLocator scrolls to p-2
+    // Patch-only directive (citations omitted): focus by 1-based ref number (5 -> p-2) and enable picking without changing items
+    const p2Row = shadow.querySelector('[data-locator="p-2"]')!;
+    const scrollP2Row = vi.fn();
+    p2Row.scrollIntoView = scrollP2Row;
+    const contextCallsBeforePatch = scheduleModelContext.mock.calls.length;
     emit({
       seq: 2,
-      items: [{ locator: "sec-1" }, { locator: "p-2" }],
-      focusLocator: "p-2",
+      picking: true,
+      focus: 5,
     });
+    expect(controller.getSnapshot().items.map((i) => i.locator)).toEqual([
+      "sec-1",
+      "p-2",
+    ]);
+    expect(controller.getSnapshot().picking).toBe(true);
+    expect(onPickingChange).toHaveBeenLastCalledWith(true);
     expect(scrollP2).toHaveBeenCalledTimes(1);
-    expect(controller.getSnapshot().items.map((i) => i.ref)).toEqual([1, 2]);
+    expect(scrollP2Row).toHaveBeenCalledTimes(1);
+    expect(p2Row.getAttribute("data-focused")).toBe("true");
+    expect(
+      shadow
+        .querySelector('[data-locator="sec-1"]')
+        ?.getAttribute("data-focused"),
+    ).toBe("false");
+    expect(scheduleModelContext).toHaveBeenCalledTimes(contextCallsBeforePatch);
 
-    // Live update with focusLocator: null does not scroll
+    // Live update with explicit focus locator and scroll: false pulses overlay without scrolling page target
     emit({
       seq: 3,
-      items: [{ locator: "sec-1" }],
-      focusLocator: null,
+      citations: [{ locator: "sec-1" }, { locator: "p-2" }],
+      focus: "sec-1",
+      scroll: false,
+    });
+    expect(scrollSec1).toHaveBeenCalledTimes(1);
+    expect(shadow.querySelectorAll(".box-pulse")).toHaveLength(1);
+    expect(
+      shadow
+        .querySelector('[data-locator="sec-1"]')
+        ?.getAttribute("data-focused"),
+    ).toBe("true");
+    expect(controller.getSnapshot().items.map((i) => i.ref)).toEqual([1, 2]);
+
+    // Live update with scroll: false and no explicit focus does not scroll
+    emit({
+      seq: 4,
+      citations: [{ locator: "sec-1" }],
+      scroll: false,
     });
     expect(scrollSec1).toHaveBeenCalledTimes(1);
     expect(scrollP2).toHaveBeenCalledTimes(1);
 
-    // Turn picking on, then collapse via directive -> collapses and disables picking
-    controller.setPicking(true);
+    // Collapse via panelOpen: false with omitted picking disables picking and clears items
     expect(controller.getSnapshot().picking).toBe(true);
     emit({
-      seq: 4,
-      items: [],
-      expanded: false,
-      focusLocator: null,
+      seq: 5,
+      citations: [],
+      panelOpen: false,
     });
-    const snap4 = controller.getSnapshot();
-    expect(snap4.items).toEqual([]);
-    expect(snap4.expanded).toBe(false);
-    expect(snap4.picking).toBe(false);
+    const snap5 = controller.getSnapshot();
+    expect(snap5.items).toEqual([]);
+    expect(snap5.expanded).toBe(false);
+    expect(snap5.picking).toBe(false);
     expect(onPickingChange).toHaveBeenLastCalledWith(false);
     expect(scheduleModelContext).toHaveBeenLastCalledWith(null, {
       debounceMs: 0,
@@ -1145,9 +1189,9 @@ describe(
           bundle: { cid: "bafy-region" },
           citations: {
             seq: 1,
-            expanded: true,
-            focusLocator: null as string | null,
-            items: [
+            panelOpen: true,
+            scroll: false,
+            citations: [
               {
                 locator: "img-1",
                 ref: 1,

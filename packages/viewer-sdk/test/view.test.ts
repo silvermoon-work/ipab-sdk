@@ -642,8 +642,8 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
               remoteCitationsSeq !== null
                 ? {
                     seq: remoteCitationsSeq,
-                    items: [{ locator: "p1", label: "Intro" }],
-                    expanded: true,
+                    citations: [{ locator: "p1", label: "Intro" }],
+                    panelOpen: true,
                   }
                 : null,
           }),
@@ -1064,8 +1064,8 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
               citationsSeq !== null
                 ? {
                     seq: citationsSeq,
-                    items: [{ locator: "p1", label: "Intro" }],
-                    expanded: true,
+                    citations: [{ locator: "p1", label: "Intro" }],
+                    panelOpen: true,
                   }
                 : null,
           }),

@@ -171,10 +171,10 @@ export interface ViewerDefinition<Model> {
     ViewerCodec<Model, ViewerFilePatch | ViewerSavePatch>,
     ...ViewerCodec<Model, ViewerFilePatch | ViewerSavePatch>[],
   ];
-  /** Read-only queries / projections (registered with readOnlyHint: true, visibility: ["model", "app"]). */
+  /** Read-only queries / projections (registered with readOnlyHint: true, visibility: ["model", "app"]). Reserved tool names (`session_state`, `save`, `load_bundle`, `set_citations`, `close`, `session_suspend`, `restore_draft`, `discard_draft`) throw at `defineViewer()` time. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   readonly queries?: Readonly<Record<string, ViewerQuery<Model, any>>>;
-  /** Write operators (serialized through the session queue; registered with visibility: ["model"] only when writable). */
+  /** Write operators (serialized through the session queue; registered with visibility: ["model"] only when writable). Reserved tool names (`session_state`, `save`, `load_bundle`, `set_citations`, `close`, `session_suspend`, `restore_draft`, `discard_draft`) throw at `defineViewer()` time. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   readonly operators?: Readonly<Record<string, ViewerOperator<Model, any>>>;
   /** Optional interactive views (omit for headless / agent-only viewers). */

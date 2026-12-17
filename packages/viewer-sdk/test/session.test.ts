@@ -650,7 +650,11 @@ describe("createViewerSession", { tags: ["unit"] }, () => {
     await expect(session.loadBundle("not-a-cid")).rejects.toThrow(
       /exact content Bundle CID/,
     );
-    await expect(session.loadBundle(CID_C)).rejects.toThrow(
+    // Rejects while dirty or pendingDraft exists unless force: true
+    await expect(session.loadBundle(CID_B)).rejects.toThrow(
+      /Cannot load_bundle while unsaved changes or a pending draft exist/,
+    );
+    await expect(session.loadBundle(CID_C, { force: true })).rejects.toThrow(
       /Unsupported exact type/,
     );
     expect(session.model).toEqual({ title: "DirtyLocal", count: 1 });
@@ -660,8 +664,8 @@ describe("createViewerSession", { tags: ["unit"] }, () => {
     expect(session.pendingDraft).toEqual(initialDraft);
     expect(snapshots).toHaveLength(0);
 
-    // Valid loadBundle to read-only text codec
-    const next = await session.loadBundle(CID_B);
+    // Valid loadBundle with force: true to read-only text codec preserves target.baseCid
+    const next = await session.loadBundle(CID_B, { force: true });
     expect(next.model).toEqual({ title: "ReadOnlyV2", count: 10 });
     expect(next.meta.bundle.cid).toBe(CID_B);
     expect(next.meta.bundle.title).toBe("V2 Text Bundle");
@@ -669,10 +673,11 @@ describe("createViewerSession", { tags: ["unit"] }, () => {
     expect(next.meta.dirty).toBe(false);
     expect(next.meta.readOnly).toBe(true);
     expect(next.meta.pendingDraft).toBeNull();
-    expect(next.meta.target?.baseCid).toBe(CID_B);
+    expect(next.meta.target?.baseCid).toBe(CID_A);
     expect(next.meta.revision).toBe(2);
     expect(snapshots).toHaveLength(1);
     expect(reports.at(-1)?.confirmedCid).toBe(CID_B);
+    expect(reports.at(-1)?.targetBaseCid).toBe(CID_A);
 
     // Now readOnly is true -> apply and save reject
     await expect(session.apply("set_title", { title: "Nope" })).rejects.toThrow(
@@ -682,16 +687,33 @@ describe("createViewerSession", { tags: ["unit"] }, () => {
       /Read-only session prohibits saving/,
     );
 
-    // Loading back a writable JSON bundle restores writability
+    // Loading back a writable JSON bundle (clean, no draft) succeeds without force
     const back = await session.loadBundle(CID_A);
     expect(back.meta.readOnly).toBe(false);
     expect(back.meta.bundle.cid).toBe(CID_A);
+    expect(back.meta.target?.baseCid).toBe(CID_A);
     expect(back.meta.revision).toBe(3);
 
     await session.close();
     await expect(session.loadBundle(CID_B)).rejects.toThrow(
       /Viewer session is closed/,
     );
+
+    // Pending draft alone (clean model) also requires force: true
+    const draftOnlySession = await createViewerSession({
+      viewer,
+      bundleCid: CID_A,
+      storage,
+    });
+    expect(draftOnlySession.dirty).toBe(false);
+    expect(draftOnlySession.pendingDraft).toEqual(initialDraft);
+    await expect(draftOnlySession.loadBundle(CID_B)).rejects.toThrow(
+      /Cannot load_bundle while unsaved changes or a pending draft exist/,
+    );
+    const forced = await draftOnlySession.loadBundle(CID_B, { force: true });
+    expect(forced.meta.pendingDraft).toBeNull();
+    expect(forced.meta.target?.baseCid).toBe(CID_A);
+    await draftOnlySession.close();
   });
 
   it("supports draft restore, discard, suspendAndClose, and shutdown negotiation", async () => {
@@ -1120,9 +1142,9 @@ describe("createViewerSession", { tags: ["unit"] }, () => {
     );
 
     // loadBundle errors: storage CID mismatch & typeCid mismatch & aborted signal
-    await expect(edgeSession.loadBundle(CID_DRAFT)).rejects.toThrow(
-      /different Bundle CID/,
-    );
+    await expect(
+      edgeSession.loadBundle(CID_DRAFT, { force: true }),
+    ).rejects.toThrow(/different Bundle CID/);
     const abCtrl = new AbortController();
     abCtrl.abort(new Error("cancelled"));
     await expect(
@@ -1303,9 +1325,9 @@ describe("createViewerSession", { tags: ["unit"] }, () => {
     await expect(overflowSession.save()).rejects.toThrow(/byte file patches/);
 
     // loadBundle with mismatched typeCid rejected
-    await expect(overflowSession.loadBundle(CID_B)).rejects.toThrow(
-      /does not match its full definition/,
-    );
+    await expect(
+      overflowSession.loadBundle(CID_B, { force: true }),
+    ).rejects.toThrow(/does not match its full definition/);
 
     // restoreDraft with wrong draft type rejected
     await expect(overflowSession.restoreDraft()).rejects.toThrow(
@@ -1645,7 +1667,7 @@ describe("createViewerSession", { tags: ["unit"] }, () => {
     session.subscribe((next) => observed.push(next));
 
     const first = session.setCitations({
-      items: [
+      citations: [
         {
           locator: "h1",
           ref: 2,
@@ -1654,8 +1676,10 @@ describe("createViewerSession", { tags: ["unit"] }, () => {
           excerpt: "Alpha excerpt",
         },
       ],
-      expanded: true,
-      focusLocator: "h1",
+      panelOpen: true,
+      picking: true,
+      focus: "h1",
+      scroll: false,
     });
 
     expect(first.meta.revision).toBe(0);
@@ -1663,7 +1687,7 @@ describe("createViewerSession", { tags: ["unit"] }, () => {
     expect(first.model).toEqual({ title: "Alpha", count: 1 });
     expect(first.meta.citations).toEqual({
       seq: 1,
-      items: [
+      citations: [
         {
           locator: "h1",
           ref: 2,
@@ -1672,23 +1696,36 @@ describe("createViewerSession", { tags: ["unit"] }, () => {
           excerpt: "Alpha excerpt",
         },
       ],
-      expanded: true,
-      focusLocator: "h1",
+      panelOpen: true,
+      picking: true,
+      focus: "h1",
+      scroll: false,
     });
     expect(observed).toHaveLength(1);
 
+    // Patch-only update omits citations
+    const patch = session.setCitations({
+      panelOpen: true,
+      focus: 2,
+    });
+    expect(patch.meta.citations).toEqual({
+      seq: 2,
+      panelOpen: true,
+      focus: 2,
+    });
+
     const second = session.setCitations({
-      items: [],
-      expanded: false,
-      focusLocator: null,
+      citations: [],
+      panelOpen: false,
+      picking: false,
     });
     expect(second.meta.revision).toBe(0);
     expect(second.meta.dirty).toBe(false);
     expect(second.meta.citations).toEqual({
-      seq: 2,
-      items: [],
-      expanded: false,
-      focusLocator: null,
+      seq: 3,
+      citations: [],
+      panelOpen: false,
+      picking: false,
     });
 
     // Switching bundles clears stale citations directive
@@ -1698,9 +1735,9 @@ describe("createViewerSession", { tags: ["unit"] }, () => {
 
     // Closing prohibits further setCitations
     await session.close();
-    expect(() => session.setCitations({ items: [] })).toThrow(
+    expect(() => session.setCitations({ citations: [] })).toThrow(
       /Viewer session is closed/,
     );
-    expect(reports.length).toBeGreaterThanOrEqual(3);
+    expect(reports.length).toBeGreaterThanOrEqual(4);
   });
 });

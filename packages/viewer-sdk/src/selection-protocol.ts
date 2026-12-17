@@ -20,7 +20,7 @@ export interface ViewerSelectionTarget {
 }
 
 export interface ViewerSelectionItem extends ViewerSelectionTarget {
-  /** Stable 1-based citation number formatted as `[1]`, `[2]`, ... */
+  /** Stable 1-based citation number ([1], [2], ...). Removing an item does not renumber remaining items; clearing all citations resets numbering to 1. */
   readonly ref: number;
 }
 

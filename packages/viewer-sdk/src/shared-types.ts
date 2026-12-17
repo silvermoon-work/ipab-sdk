@@ -40,9 +40,16 @@ export interface ViewerCitationDirectiveItem {
 
 export interface ViewerCitationsDirective {
   readonly seq: number;
-  readonly items: readonly ViewerCitationDirectiveItem[];
-  readonly expanded?: boolean;
-  readonly focusLocator?: string | null;
+  /** Present when replacing/clearing citations; omitted when only updating panel/picking/focus state. */
+  readonly citations?: readonly ViewerCitationDirectiveItem[];
+  /** Open or collapse the Citations panel; omitted leaves current panel state unchanged. */
+  readonly panelOpen?: boolean;
+  /** Enable or disable interactive picking/inspect mode; omitted leaves current picking state unchanged. */
+  readonly picking?: boolean;
+  /** Target locator string or 1-based citation ref number to highlight/focus in both page and panel. */
+  readonly focus?: string | number;
+  /** Whether focusing scrolls the page target into view (defaults to true; set false to suppress page scroll). */
+  readonly scroll?: boolean;
 }
 
 export interface ViewerSessionMeta {

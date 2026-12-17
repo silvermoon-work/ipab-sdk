@@ -142,10 +142,22 @@ export interface ViewerSaveOptions extends ViewerOperationOptions {
   readonly expectCid?: string;
 }
 
+export interface ViewerLoadBundleOptions extends ViewerOperationOptions {
+  /** Allow discarding unsaved edits or a pending local draft when loading a new Bundle CID. */
+  readonly force?: boolean;
+}
+
 export interface SetViewerCitationsOptions {
-  readonly items: readonly ViewerCitationDirectiveItem[];
-  readonly expanded?: boolean;
-  readonly focusLocator?: string | null;
+  /** Omit to keep existing citations unchanged; pass [] to clear all. */
+  readonly citations?: readonly ViewerCitationDirectiveItem[];
+  /** Open or collapse the Citations panel; omit to leave unchanged. */
+  readonly panelOpen?: boolean;
+  /** Enable or disable interactive picking/inspect mode; omit to leave unchanged. */
+  readonly picking?: boolean;
+  /** Target locator string or 1-based citation ref number to highlight/focus in both page and panel. */
+  readonly focus?: string | number;
+  /** Whether focusing scrolls the page target into view (defaults to true; set false to suppress page scroll). */
+  readonly scroll?: boolean;
 }
 
 /** Ports implemented by a host adapter; the session never accesses a CLI or Store directly. */
@@ -223,7 +235,7 @@ export interface ViewerSession<Model = unknown> {
   /** Live-sync in-place: loads a new Bundle CID, updates model/bundle/confirmedCid, increments revision, and notifies subscribers/host. */
   loadBundle(
     bundleCid: string,
-    options?: ViewerOperationOptions,
+    options?: ViewerLoadBundleOptions,
   ): Promise<ViewerSessionState<Model>>;
   /** Push an Agent-driven citations/panel directive to the open View without bumping revision or dirty state. */
   setCitations(options: SetViewerCitationsOptions): ViewerSessionState<Model>;
@@ -403,39 +415,46 @@ export async function createViewerSession<Model>(
     directive: ViewerCitationsDirective | null,
   ): ViewerCitationsDirective | null {
     if (directive === null) return null;
-    const items = Object.freeze(
-      directive.items.map((item) =>
-        Object.freeze({
-          locator: item.locator,
-          ...(item.ref !== undefined ? { ref: item.ref } : {}),
-          ...(item.label !== undefined ? { label: item.label } : {}),
-          ...(item.kind !== undefined ? { kind: item.kind } : {}),
-          ...(item.excerpt !== undefined ? { excerpt: item.excerpt } : {}),
-          ...(item.region !== undefined
-            ? {
-                region: Object.freeze({
-                  x: item.region.x,
-                  y: item.region.y,
-                  width: item.region.width,
-                  height: item.region.height,
-                  ...(item.region.unit !== undefined
-                    ? { unit: item.region.unit }
-                    : {}),
-                }),
-              }
-            : {}),
-        }),
-      ),
-    );
+    const citations =
+      directive.citations !== undefined
+        ? Object.freeze(
+            directive.citations.map((item) =>
+              Object.freeze({
+                locator: item.locator,
+                ...(item.ref !== undefined ? { ref: item.ref } : {}),
+                ...(item.label !== undefined ? { label: item.label } : {}),
+                ...(item.kind !== undefined ? { kind: item.kind } : {}),
+                ...(item.excerpt !== undefined
+                  ? { excerpt: item.excerpt }
+                  : {}),
+                ...(item.region !== undefined
+                  ? {
+                      region: Object.freeze({
+                        x: item.region.x,
+                        y: item.region.y,
+                        width: item.region.width,
+                        height: item.region.height,
+                        ...(item.region.unit !== undefined
+                          ? { unit: item.region.unit }
+                          : {}),
+                      }),
+                    }
+                  : {}),
+              }),
+            ),
+          )
+        : undefined;
     return Object.freeze({
       seq: directive.seq,
-      items,
-      ...(directive.expanded !== undefined
-        ? { expanded: directive.expanded }
+      ...(citations !== undefined ? { citations } : {}),
+      ...(directive.panelOpen !== undefined
+        ? { panelOpen: directive.panelOpen }
         : {}),
-      ...(directive.focusLocator !== undefined
-        ? { focusLocator: directive.focusLocator }
+      ...(directive.picking !== undefined
+        ? { picking: directive.picking }
         : {}),
+      ...(directive.focus !== undefined ? { focus: directive.focus } : {}),
+      ...(directive.scroll !== undefined ? { scroll: directive.scroll } : {}),
     });
   }
 
@@ -1143,6 +1162,11 @@ export async function createViewerSession<Model>(
       return enqueue(async () => {
         assertNotTerminated();
         sig.throwIfAborted();
+        if ((isDirty() || currentPendingDraft !== null) && !request.force) {
+          throw new Error(
+            "Cannot load_bundle while unsaved changes or a pending draft exist; save/discard first or pass force: true.",
+          );
+        }
         const nextSource = await options.storage.open(bundleCid, {
           signal: sig,
         });
@@ -1181,9 +1205,6 @@ export async function createViewerSession<Model>(
         currentPendingDraft = null;
         currentCitations = null;
         stagedDraft = undefined;
-        if (targetUri !== null) {
-          currentTargetBaseCid = bundleCid;
-        }
         revision++;
         publish();
         void scheduleReport();
@@ -1195,13 +1216,15 @@ export async function createViewerSession<Model>(
       citationsSeq += 1;
       currentCitations = cloneCitationsDirective({
         seq: citationsSeq,
-        items: request.items,
-        ...(request.expanded !== undefined
-          ? { expanded: request.expanded }
+        ...(request.citations !== undefined
+          ? { citations: request.citations }
           : {}),
-        ...(request.focusLocator !== undefined
-          ? { focusLocator: request.focusLocator }
+        ...(request.panelOpen !== undefined
+          ? { panelOpen: request.panelOpen }
           : {}),
+        ...(request.picking !== undefined ? { picking: request.picking } : {}),
+        ...(request.focus !== undefined ? { focus: request.focus } : {}),
+        ...(request.scroll !== undefined ? { scroll: request.scroll } : {}),
       });
       publish();
       void scheduleReport();

@@ -2,7 +2,7 @@ import type { McpAppModelContextParams } from "@ipab/mcp-apps-sdk/view";
 import {
   DEFAULT_VIEWER_SELECTION_LABELS,
   extractDomSelectionTarget,
-  formatSelectionFeedbackMessage,
+  formatCitationTag,
   formatSelectionModelContext,
   VIEWER_TARGET_ATTR,
   type ViewerSelectionItem,
@@ -11,22 +11,24 @@ import {
   type ViewerSelectionSnapshot,
   type ViewerSelectionTarget,
 } from "./selection-protocol.js";
+import type {
+  ViewerCitationDirectiveItem,
+  ViewerCitationsDirective,
+  ViewerSelectionRegion,
+} from "./shared-types.js";
 
 export interface ViewerSelectionRuntime {
   readonly current?: {
     readonly meta?: {
       readonly revision?: number;
       readonly bundle?: { readonly cid?: string };
+      readonly citations?: ViewerCitationsDirective | null;
     };
   };
   subscribe?(listener: (state: unknown) => void): () => void;
   scheduleModelContext(
     params: McpAppModelContextParams | null,
     options?: { readonly debounceMs?: number },
-  ): Promise<void>;
-  sendMessage(
-    text: string,
-    options?: { readonly timeoutMs?: number },
   ): Promise<void>;
 }
 
@@ -50,19 +52,23 @@ export type ViewerSelectionStrategy =
 export type ViewerSelectionPosition =
   "bottom-right" | "bottom-left" | "top-right" | "top-left";
 
+export interface ViewerSelectionZIndex {
+  readonly overlay?: number;
+  readonly dock?: number;
+}
+
 export interface MountViewerSelectionOptions {
   readonly strategy: ViewerSelectionStrategy;
   readonly host?: Element;
   readonly document?: Document;
   readonly window?: Window;
   readonly position?: ViewerSelectionPosition;
+  readonly zIndex?: ViewerSelectionZIndex;
   readonly labels?: Partial<ViewerSelectionLabels>;
   readonly debounceMs?: number;
   readonly formatContext?: (
     snapshot: ViewerSelectionPayload,
   ) => McpAppModelContextParams | null;
-  readonly formatMessage?: (snapshot: ViewerSelectionPayload) => string;
-  readonly onSendError?: (error: unknown) => void;
 }
 
 export interface ViewerSelectionController {
@@ -73,15 +79,14 @@ export interface ViewerSelectionController {
   addTarget(target: ViewerSelectionTarget): void;
   removeTarget(locator: string): void;
   setTargets(targets: readonly ViewerSelectionTarget[]): void;
-  setComment(locator: string, comment: string): void;
-  setNote(note: string): void;
+  copyReference(locatorOrRef: string | number): Promise<boolean>;
   clear(): void;
-  send(): Promise<boolean>;
   syncDom(): void;
   dispose(): void;
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+const COPIED_FEEDBACK_MS = 1200;
 
 interface SvgIconSpec {
   readonly paths: readonly string[];
@@ -94,11 +99,8 @@ interface SvgIconSpec {
 
 const ICONS = {
   target: {
-    circles: [{ cx: "8", cy: "8", r: "5.2" }],
-    paths: [
-      "M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2",
-      "M8 6.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z",
-    ],
+    circles: [{ cx: "8", cy: "8", r: "4.5" }],
+    paths: ["M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2"],
   },
   crosshair: {
     paths: ["M3 3l4.2 10.2 1.6-3.7 3.7-1.6L3 3z", "M9.5 9.5L13 13"],
@@ -116,9 +118,6 @@ const ICONS = {
   locate: {
     circles: [{ cx: "8", cy: "8", r: "3.5" }],
     paths: ["M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2"],
-  },
-  send: {
-    paths: ["M14 2L7.2 8.8", "M14 2l-4.2 12-2.6-5.2L2 6.2 14 2z"],
   },
   arrowUp: {
     paths: ["M8 12.5V3.5", "M4.5 7L8 3.5 11.5 7"],
@@ -154,7 +153,12 @@ function createIcon(doc: Document, spec: SvgIconSpec): SVGSVGElement {
   return svg;
 }
 
-function createStyles(position: ViewerSelectionPosition): string {
+function createStyles(
+  position: ViewerSelectionPosition,
+  zIndex?: ViewerSelectionZIndex,
+): string {
+  const overlayZIndex = zIndex?.overlay ?? 2147483646;
+  const dockZIndex = zIndex?.dock ?? 2147483647;
   const dockPos =
     position === "bottom-left"
       ? "bottom: 16px; left: 16px; align-items: flex-start;"
@@ -201,7 +205,7 @@ function createStyles(position: ViewerSelectionPosition): string {
   position: fixed;
   inset: 0;
   pointer-events: none;
-  z-index: 2147483646;
+  z-index: ${String(overlayZIndex)};
 }
 .box {
   position: fixed;
@@ -211,6 +215,23 @@ function createStyles(position: ViewerSelectionPosition): string {
 .box-selected {
   border: 2px solid var(--ipab-sel-accent);
   background: var(--ipab-sel-accent-soft);
+}
+.box-ref-badge {
+  position: fixed;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--ipab-sel-accent);
+  color: var(--ipab-sel-accent-fg);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  box-shadow: var(--ipab-sel-shadow);
+  pointer-events: none;
 }
 .box-hover {
   border: 2px dashed var(--ipab-sel-accent);
@@ -253,7 +274,7 @@ function createStyles(position: ViewerSelectionPosition): string {
 .parent-btn:hover { background: rgba(255, 255, 255, 0.34); }
 .dock {
   position: fixed;
-  z-index: 2147483647;
+  z-index: ${String(dockZIndex)};
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -303,7 +324,7 @@ function createStyles(position: ViewerSelectionPosition): string {
 .panel {
   width: 320px;
   max-width: calc(100vw - 32px);
-  max-height: 420px;
+  max-height: 360px;
   display: flex;
   flex-direction: column;
   border: 1px solid var(--ipab-sel-border);
@@ -354,48 +375,67 @@ function createStyles(position: ViewerSelectionPosition): string {
   background: var(--ipab-sel-accent);
   color: var(--ipab-sel-accent-fg);
 }
-.icon-btn.primary {
-  background: var(--ipab-sel-accent);
-  color: var(--ipab-sel-accent-fg);
-}
 .icon-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
 }
 .list {
   flex: 1 1 auto;
+  min-height: 44px;
+  max-height: 240px;
   overflow-y: auto;
   padding: 8px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 .empty {
-  padding: 16px 8px;
+  padding: 12px 8px;
   text-align: center;
   font-size: 12px;
   color: var(--ipab-sel-muted);
 }
 .item {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
   gap: 6px;
-  padding: 7px 8px;
+  padding: 5px 7px;
   border: 1px solid var(--ipab-sel-border);
   border-radius: 8px;
   background: var(--ipab-sel-surface);
 }
-.item-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-.item-meta {
+.item-copy {
+  flex: 1 1 auto;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-width: 0;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.item-copy:hover .item-label {
+  color: var(--ipab-sel-accent);
+}
+.ref-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--ipab-sel-accent);
+  color: var(--ipab-sel-accent-fg);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
 }
 .item-label {
   font-size: 12px;
@@ -413,38 +453,25 @@ function createStyles(position: ViewerSelectionPosition): string {
   font-size: 10px;
   font-weight: 600;
 }
-.input {
-  width: 100%;
-  height: 28px;
-  padding: 0 8px;
-  border: 1px solid var(--ipab-sel-border);
-  border-radius: 6px;
-  background: var(--ipab-sel-bg);
-  color: var(--ipab-sel-fg);
-  font-family: inherit;
-  font-size: 12px;
+.copied-pill {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--ipab-sel-accent);
+  color: var(--ipab-sel-accent-fg);
+  font-size: 10px;
+  font-weight: 600;
 }
-.input:focus {
-  outline: 2px solid var(--ipab-sel-accent-soft);
-  border-color: var(--ipab-sel-accent);
-}
-.error {
-  margin: 0 8px 6px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: var(--ipab-sel-danger-bg);
-  color: var(--ipab-sel-danger);
-  font-size: 11px;
-}
-.error[hidden] { display: none; }
-.footer {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
+.copied-pill[hidden] { display: none; }
+.hint {
+  padding: 6px 10px;
   border-top: 1px solid var(--ipab-sel-border);
   background: var(--ipab-sel-surface);
+  color: var(--ipab-sel-muted);
+  font-size: 11px;
+  line-height: 1.35;
 }
+.hint[hidden] { display: none; }
 `;
 }
 
@@ -458,6 +485,159 @@ function readRevision(state: unknown): number | null {
     : null;
 }
 
+function readBundleCid(state: unknown): string | null {
+  if (state === null || typeof state !== "object") return null;
+  const meta = (state as { readonly meta?: unknown }).meta;
+  if (meta === null || typeof meta !== "object") return null;
+  const bundle = (meta as { readonly bundle?: unknown }).bundle;
+  if (bundle === null || typeof bundle !== "object") return null;
+  const cid = (bundle as { readonly cid?: unknown }).cid;
+  return typeof cid === "string" && cid.length > 0 ? cid : null;
+}
+
+function readCitationsDirective(
+  state: unknown,
+): ViewerCitationsDirective | null {
+  if (state === null || typeof state !== "object") return null;
+  const meta = (state as { readonly meta?: unknown }).meta;
+  if (meta === null || typeof meta !== "object") return null;
+  const citations = (meta as { readonly citations?: unknown }).citations;
+  if (citations === null || typeof citations !== "object") return null;
+  const seq = (citations as { readonly seq?: unknown }).seq;
+  const items = (citations as { readonly items?: unknown }).items;
+  if (
+    typeof seq !== "number" ||
+    !Number.isFinite(seq) ||
+    !Array.isArray(items)
+  ) {
+    return null;
+  }
+  return citations as ViewerCitationsDirective;
+}
+
+interface ClipBounds {
+  top: number;
+  left: number;
+  right: number;
+  bottom: number;
+}
+
+interface ClippedRect {
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+const OVERFLOW_CLIP_VALUES = new Set(["hidden", "clip", "scroll", "auto"]);
+
+function isJsdomZeroRect(rect: ClippedRect): boolean {
+  return (
+    rect.width === 0 && rect.height === 0 && rect.top === 0 && rect.left === 0
+  );
+}
+
+function resolveTargetRect(
+  elementRect: DOMRect,
+  region?: ViewerSelectionRegion,
+): ClippedRect {
+  if (!region || isJsdomZeroRect(elementRect)) {
+    return {
+      left: elementRect.left,
+      top: elementRect.top,
+      right: elementRect.right,
+      bottom: elementRect.bottom,
+      width: elementRect.width,
+      height: elementRect.height,
+    };
+  }
+  const left =
+    region.unit === "px"
+      ? elementRect.left + region.x
+      : elementRect.left + region.x * elementRect.width;
+  const top =
+    region.unit === "px"
+      ? elementRect.top + region.y
+      : elementRect.top + region.y * elementRect.height;
+  const width =
+    region.unit === "px" ? region.width : region.width * elementRect.width;
+  const height =
+    region.unit === "px" ? region.height : region.height * elementRect.height;
+  return {
+    left,
+    top,
+    right: left + width,
+    bottom: top + height,
+    width,
+    height,
+  };
+}
+
+function clipRectToBounds(
+  rect: ClippedRect,
+  bounds: ClipBounds,
+): ClippedRect | null {
+  if (isJsdomZeroRect(rect)) {
+    return {
+      left: rect.left,
+      top: rect.top,
+      right: rect.right,
+      bottom: rect.bottom,
+      width: rect.width,
+      height: rect.height,
+    };
+  }
+  const left = Math.max(rect.left, bounds.left);
+  const top = Math.max(rect.top, bounds.top);
+  const right = Math.min(rect.right, bounds.right);
+  const bottom = Math.min(rect.bottom, bounds.bottom);
+  if (right <= left || bottom <= top) {
+    return null;
+  }
+  return {
+    left,
+    top,
+    right,
+    bottom,
+    width: right - left,
+    height: bottom - top,
+  };
+}
+
+function cloneRegion(region: ViewerSelectionRegion): ViewerSelectionRegion {
+  return {
+    x: region.x,
+    y: region.y,
+    width: region.width,
+    height: region.height,
+    ...(region.unit !== undefined ? { unit: region.unit } : {}),
+  };
+}
+
+function cloneSelectionItem(item: ViewerSelectionItem): ViewerSelectionItem {
+  return {
+    ...item,
+    ...(item.region ? { region: cloneRegion(item.region) } : {}),
+  };
+}
+
+function isRegionSame(
+  a: ViewerSelectionRegion | undefined,
+  b: ViewerSelectionRegion | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.x === b.x &&
+    a.y === b.y &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.unit === b.unit
+  );
+}
+
 function isTargetSame(
   a: ViewerSelectionTarget,
   b: ViewerSelectionTarget,
@@ -466,7 +646,8 @@ function isTargetSame(
     a.locator === b.locator &&
     a.label === b.label &&
     a.kind === b.kind &&
-    a.excerpt === b.excerpt
+    a.excerpt === b.excerpt &&
+    isRegionSame(a.region, b.region)
   );
 }
 
@@ -492,22 +673,22 @@ export function mountViewerSelection(
   };
   const position: ViewerSelectionPosition = options.position ?? "bottom-right";
   const formatContext = options.formatContext ?? formatSelectionModelContext;
-  const formatMessage = options.formatMessage ?? formatSelectionFeedbackMessage;
   const strategy = options.strategy;
   const domRoot: ParentNode =
     strategy.type === "dom" ? (strategy.root ?? doc) : doc;
 
   let picking = false;
   let expanded = false;
-  let sending = false;
   let disposed = false;
-  let note = "";
-  let sendError: string | null = null;
+  let nextRef = 1;
+  let lastDirectiveSeq = 0;
   let revision: number | null = readRevision(runtime.current);
+  let bundleCid: string | null = readBundleCid(runtime.current);
   let items: ViewerSelectionItem[] = [];
   let hoveredElement: Element | null = null;
   let pulseElement: Element | null = null;
   let pulseTimer: ReturnType<typeof setTimeout> | undefined;
+  const copiedTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   // Build Shadow DOM host and UI shell
   const hostEl = doc.createElement("div");
@@ -515,7 +696,7 @@ export function mountViewerSelection(
   const shadow = hostEl.attachShadow({ mode: "open" });
 
   const styleEl = doc.createElement("style");
-  styleEl.textContent = createStyles(position);
+  styleEl.textContent = createStyles(position, options.zIndex);
   shadow.appendChild(styleEl);
 
   const overlayEl = doc.createElement("div");
@@ -572,30 +753,12 @@ export function mountViewerSelection(
   listEl.className = "list";
   panelEl.appendChild(listEl);
 
-  const errorEl = doc.createElement("div");
-  errorEl.className = "error";
-  errorEl.setAttribute("role", "alert");
-  errorEl.hidden = true;
-  panelEl.appendChild(errorEl);
-
-  const footerEl = doc.createElement("div");
-  footerEl.className = "footer";
-  panelEl.appendChild(footerEl);
-
-  const noteInput = doc.createElement("input");
-  noteInput.type = "text";
-  noteInput.className = "input";
-  noteInput.placeholder = labels.notePlaceholder;
-  noteInput.setAttribute("aria-label", labels.notePlaceholder);
-  noteInput.setAttribute("data-field", "note");
-  footerEl.appendChild(noteInput);
-
-  const sendBtn = doc.createElement("button");
-  sendBtn.type = "button";
-  sendBtn.className = "icon-btn primary";
-  sendBtn.setAttribute("data-action", "send");
-  sendBtn.appendChild(createIcon(doc, ICONS.send));
-  footerEl.appendChild(sendBtn);
+  const hintEl = doc.createElement("div");
+  hintEl.className = "hint";
+  hintEl.setAttribute("data-role", "usage-hint");
+  hintEl.textContent = labels.usageHint;
+  hintEl.hidden = true;
+  panelEl.appendChild(hintEl);
 
   const fabBtn = doc.createElement("button");
   fabBtn.type = "button";
@@ -613,22 +776,23 @@ export function mountViewerSelection(
 
   hostParent.appendChild(hostEl);
 
-  // Track rendered item rows by locator to preserve input focus while typing
   const itemRows = new Map<
     string,
     {
       readonly row: HTMLDivElement;
+      readonly copyBtn: HTMLButtonElement;
+      readonly refBadgeEl: HTMLSpanElement;
       readonly labelEl: HTMLSpanElement;
       readonly kindEl: HTMLSpanElement;
-      readonly commentInput: HTMLInputElement;
+      readonly copiedEl: HTMLSpanElement;
     }
   >();
 
   function getPayload(): ViewerSelectionPayload {
     return {
       revision,
-      note,
-      items: items.map((item) => ({ ...item })),
+      bundleCid,
+      items: items.map(cloneSelectionItem),
     };
   }
 
@@ -655,7 +819,71 @@ export function mountViewerSelection(
   }
 
   function notifySelectionsChanged(): void {
-    strategy.onSelectionsChange?.(items.map((item) => ({ ...item })));
+    strategy.onSelectionsChange?.(items.map(cloneSelectionItem));
+  }
+
+  function clearCopiedTimer(locator: string): void {
+    const timer = copiedTimers.get(locator);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      copiedTimers.delete(locator);
+    }
+  }
+
+  function showCopiedFeedback(item: ViewerSelectionItem): void {
+    const entry = itemRows.get(item.locator);
+    if (!entry) return;
+    clearCopiedTimer(item.locator);
+    entry.copyBtn.setAttribute("data-copied", "true");
+    entry.copyBtn.title = labels.copiedReference;
+    entry.copiedEl.hidden = false;
+    const timer = setTimeout(() => {
+      copiedTimers.delete(item.locator);
+      if (disposed) return;
+      const currentEntry = itemRows.get(item.locator);
+      if (!currentEntry) return;
+      const currentItem = items.find((i) => i.locator === item.locator);
+      currentEntry.copyBtn.removeAttribute("data-copied");
+      currentEntry.copyBtn.title = currentItem
+        ? `${labels.copyReference} ${formatCitationTag(currentItem.ref)}`
+        : labels.copyReference;
+      currentEntry.copiedEl.hidden = true;
+    }, COPIED_FEEDBACK_MS);
+    copiedTimers.set(item.locator, timer);
+  }
+
+  async function copyReference(
+    locatorOrRef: string | number,
+  ): Promise<boolean> {
+    if (isDisposed()) return false;
+    const item =
+      typeof locatorOrRef === "number"
+        ? items.find((entry) => entry.ref === locatorOrRef)
+        : items.find((entry) => entry.locator === locatorOrRef);
+    if (!item) return false;
+
+    const nav = (win?.navigator ?? globalThis.navigator) as
+      | {
+          readonly clipboard?: {
+            readonly writeText?: (text: string) => Promise<void>;
+          };
+        }
+      | undefined;
+    const writeText = nav?.clipboard?.writeText;
+    if (typeof writeText !== "function") {
+      return false;
+    }
+
+    try {
+      await writeText.call(nav?.clipboard, formatCitationTag(item.ref));
+    } catch {
+      return false;
+    }
+
+    if (!disposed) {
+      showCopiedFeedback(item);
+    }
+    return true;
   }
 
   function isInsideHost(event: Event): boolean {
@@ -721,7 +949,52 @@ export function mountViewerSelection(
     return map;
   }
 
-  function appendRectBox(rect: DOMRect, className: string): void {
+  function computeVisibleClipRect(element: Element): ClipBounds {
+    const viewportWidth =
+      win && win.innerWidth > 0
+        ? win.innerWidth
+        : doc.documentElement.clientWidth;
+    const viewportHeight =
+      win && win.innerHeight > 0
+        ? win.innerHeight
+        : doc.documentElement.clientHeight;
+    const clip: ClipBounds = {
+      top: 0,
+      left: 0,
+      right: viewportWidth,
+      bottom: viewportHeight,
+    };
+
+    const getStyle = win ? win.getComputedStyle.bind(win) : undefined;
+    if (!getStyle) return clip;
+
+    let ancestor = element.parentElement;
+    while (ancestor && ancestor !== doc.documentElement) {
+      const style = getStyle(ancestor);
+      const ox = style.overflowX || style.overflow;
+      const oy = style.overflowY || style.overflow;
+      const clipX = OVERFLOW_CLIP_VALUES.has(ox);
+      const clipY = OVERFLOW_CLIP_VALUES.has(oy);
+      if (clipX || clipY) {
+        const aRect = ancestor.getBoundingClientRect();
+        if (!isJsdomZeroRect(aRect)) {
+          if (clipX) {
+            clip.left = Math.max(clip.left, aRect.left);
+            clip.right = Math.min(clip.right, aRect.right);
+          }
+          if (clipY) {
+            clip.top = Math.max(clip.top, aRect.top);
+            clip.bottom = Math.min(clip.bottom, aRect.bottom);
+          }
+        }
+      }
+      ancestor = ancestor.parentElement;
+    }
+
+    return clip;
+  }
+
+  function appendRectBox(rect: ClippedRect, className: string): void {
     const box = doc.createElement("div");
     box.className = `box ${className}`;
     box.style.left = `${String(rect.left)}px`;
@@ -740,73 +1013,108 @@ export function mountViewerSelection(
       for (const item of items) {
         const entry = domMap.get(item.locator);
         if (entry) {
-          appendRectBox(entry.element.getBoundingClientRect(), "box-selected");
+          const bounds = computeVisibleClipRect(entry.element);
+          const targetRect = resolveTargetRect(
+            entry.element.getBoundingClientRect(),
+            item.region,
+          );
+          const clipped = clipRectToBounds(targetRect, bounds);
+          if (!clipped) continue;
+          appendRectBox(clipped, "box-selected");
+          const refBadge = doc.createElement("div");
+          refBadge.className = "box-ref-badge";
+          refBadge.textContent = formatCitationTag(item.ref);
+          refBadge.style.left = `${String(Math.max(bounds.left + 2, clipped.left))}px`;
+          refBadge.style.top = `${String(Math.max(bounds.top + 2, clipped.top - 9))}px`;
+          overlayEl.appendChild(refBadge);
         }
       }
     }
 
     if (pulseElement && isWithinRoot(pulseElement)) {
-      appendRectBox(pulseElement.getBoundingClientRect(), "box-pulse");
+      const bounds = computeVisibleClipRect(pulseElement);
+      const clipped = clipRectToBounds(
+        pulseElement.getBoundingClientRect(),
+        bounds,
+      );
+      if (clipped) {
+        appendRectBox(clipped, "box-pulse");
+      }
     }
 
     if (picking && hoveredElement && isWithinRoot(hoveredElement)) {
       const hoveredTarget = extractDomSelectionTarget(hoveredElement);
       if (hoveredTarget) {
-        const rect = hoveredElement.getBoundingClientRect();
-        appendRectBox(rect, "box-hover");
+        const bounds = computeVisibleClipRect(hoveredElement);
+        const clipped = clipRectToBounds(
+          hoveredElement.getBoundingClientRect(),
+          bounds,
+        );
+        if (clipped) {
+          appendRectBox(clipped, "box-hover");
 
-        const pill = doc.createElement("div");
-        pill.className = "hover-pill";
-        pill.style.left = `${String(Math.max(4, rect.left))}px`;
-        pill.style.top = `${String(Math.max(4, rect.top - 24))}px`;
+          const pill = doc.createElement("div");
+          pill.className = "hover-pill";
+          pill.style.left = `${String(Math.max(bounds.left + 2, clipped.left))}px`;
+          pill.style.top = `${String(Math.max(bounds.top + 2, clipped.top - 24))}px`;
 
-        const pillText = doc.createElement("span");
-        pillText.textContent = hoveredTarget.label;
-        pill.appendChild(pillText);
+          const pillText = doc.createElement("span");
+          pillText.textContent = hoveredTarget.label;
+          pill.appendChild(pillText);
 
-        const parentEl = findParentTargetElement(hoveredElement);
-        if (parentEl) {
-          const parentTarget = extractDomSelectionTarget(parentEl);
-          if (parentTarget) {
-            const parentBtn = doc.createElement("button");
-            parentBtn.type = "button";
-            parentBtn.className = "parent-btn";
-            parentBtn.setAttribute("data-action", "select-parent");
-            parentBtn.setAttribute("aria-label", labels.selectParent);
-            parentBtn.title = `${labels.selectParent}: ${parentTarget.label}`;
-            parentBtn.appendChild(createIcon(doc, ICONS.arrowUp));
-            parentBtn.addEventListener("click", (event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              hoveredElement = parentEl;
-              toggleTarget(parentTarget);
-            });
-            pill.appendChild(parentBtn);
+          const parentEl = findParentTargetElement(hoveredElement);
+          if (parentEl) {
+            const parentTarget = extractDomSelectionTarget(parentEl);
+            if (parentTarget) {
+              const parentBtn = doc.createElement("button");
+              parentBtn.type = "button";
+              parentBtn.className = "parent-btn";
+              parentBtn.setAttribute("data-action", "select-parent");
+              parentBtn.setAttribute("aria-label", labels.selectParent);
+              parentBtn.title = `${labels.selectParent}: ${parentTarget.label}`;
+              parentBtn.appendChild(createIcon(doc, ICONS.arrowUp));
+              parentBtn.addEventListener("click", (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                hoveredElement = parentEl;
+                toggleTarget(parentTarget);
+              });
+              pill.appendChild(parentBtn);
+            }
           }
-        }
 
-        overlayEl.appendChild(pill);
+          overlayEl.appendChild(pill);
+        }
       }
     }
   }
 
   function createItemRow(item: ViewerSelectionItem) {
+    const tag = formatCitationTag(item.ref);
     const row = doc.createElement("div");
     row.className = "item";
     row.setAttribute("data-locator", item.locator);
+    row.setAttribute("data-ref", String(item.ref));
 
-    const top = doc.createElement("div");
-    top.className = "item-top";
-    row.appendChild(top);
+    const copyBtn = doc.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "item-copy";
+    copyBtn.setAttribute("data-action", "copy");
+    copyBtn.title = `${labels.copyReference} ${tag}`;
+    copyBtn.addEventListener("click", () => {
+      void copyReference(item.locator);
+    });
+    row.appendChild(copyBtn);
 
-    const meta = doc.createElement("div");
-    meta.className = "item-meta";
-    top.appendChild(meta);
+    const refBadgeEl = doc.createElement("span");
+    refBadgeEl.className = "ref-badge";
+    refBadgeEl.textContent = tag;
+    copyBtn.appendChild(refBadgeEl);
 
     const labelEl = doc.createElement("span");
     labelEl.className = "item-label";
     labelEl.textContent = item.label;
-    meta.appendChild(labelEl);
+    copyBtn.appendChild(labelEl);
 
     const kindEl = doc.createElement("span");
     kindEl.className = "kind-pill";
@@ -815,11 +1123,17 @@ export function mountViewerSelection(
     } else {
       kindEl.hidden = true;
     }
-    meta.appendChild(kindEl);
+    copyBtn.appendChild(kindEl);
+
+    const copiedEl = doc.createElement("span");
+    copiedEl.className = "copied-pill";
+    copiedEl.textContent = labels.copiedReference;
+    copiedEl.hidden = true;
+    copyBtn.appendChild(copiedEl);
 
     const rowActions = doc.createElement("div");
     rowActions.className = "actions";
-    top.appendChild(rowActions);
+    row.appendChild(rowActions);
 
     const focusBtn = doc.createElement("button");
     focusBtn.type = "button";
@@ -845,19 +1159,7 @@ export function mountViewerSelection(
     });
     rowActions.appendChild(removeBtn);
 
-    const commentInput = doc.createElement("input");
-    commentInput.type = "text";
-    commentInput.className = "input";
-    commentInput.placeholder = labels.commentPlaceholder;
-    commentInput.setAttribute("aria-label", labels.commentPlaceholder);
-    commentInput.setAttribute("data-field", "comment");
-    commentInput.value = item.comment;
-    commentInput.addEventListener("input", () => {
-      setComment(item.locator, commentInput.value);
-    });
-    row.appendChild(commentInput);
-
-    return { row, labelEl, kindEl, commentInput };
+    return { row, copyBtn, refBadgeEl, labelEl, kindEl, copiedEl };
   }
 
   function render(): void {
@@ -881,29 +1183,14 @@ export function mountViewerSelection(
     pickBtn.setAttribute("aria-label", pickLabel);
     pickBtn.title = pickLabel;
 
-    const canSend = !sending && (items.length > 0 || note.trim().length > 0);
-    clearBtn.disabled = items.length === 0 && note.length === 0;
-    sendBtn.disabled = !canSend;
-    const sendLabel = sending ? labels.sending : labels.send;
-    sendBtn.setAttribute("aria-label", sendLabel);
-    sendBtn.title = sendLabel;
-
-    if (noteInput.value !== note) {
-      noteInput.value = note;
-    }
-
-    if (sendError !== null) {
-      errorEl.hidden = false;
-      errorEl.textContent = sendError;
-    } else {
-      errorEl.hidden = true;
-      errorEl.textContent = "";
-    }
+    clearBtn.disabled = items.length === 0;
+    hintEl.hidden = items.length === 0;
 
     // Reconcile item rows
     const activeLocators = new Set(items.map((item) => item.locator));
     for (const [locator, entry] of itemRows) {
       if (!activeLocators.has(locator)) {
+        clearCopiedTimer(locator);
         entry.row.remove();
         itemRows.delete(locator);
       }
@@ -927,16 +1214,18 @@ export function mountViewerSelection(
           entry = createItemRow(item);
           itemRows.set(item.locator, entry);
         } else {
+          const tag = formatCitationTag(item.ref);
+          entry.refBadgeEl.textContent = tag;
           entry.labelEl.textContent = item.label;
+          if (!copiedTimers.has(item.locator)) {
+            entry.copyBtn.title = `${labels.copyReference} ${tag}`;
+          }
           if (item.kind) {
             entry.kindEl.hidden = false;
             entry.kindEl.textContent = item.kind;
           } else {
             entry.kindEl.hidden = true;
             entry.kindEl.textContent = "";
-          }
-          if (entry.commentInput.value !== item.comment) {
-            entry.commentInput.value = item.comment;
           }
         }
         const currentAtIndex = listEl.children[i];
@@ -1041,7 +1330,9 @@ export function mountViewerSelection(
 
   // UI event handlers
   fabBtn.addEventListener("click", () => {
-    setExpanded(!expanded);
+    const next = !expanded;
+    setExpanded(next);
+    setPicking(next);
   });
   pickBtn.addEventListener("click", () => {
     setPicking(!picking);
@@ -1051,12 +1342,7 @@ export function mountViewerSelection(
   });
   closeBtn.addEventListener("click", () => {
     setExpanded(false);
-  });
-  noteInput.addEventListener("input", () => {
-    setNote(noteInput.value);
-  });
-  sendBtn.addEventListener("click", () => {
-    void send();
+    setPicking(false);
   });
 
   // Controller methods
@@ -1088,12 +1374,14 @@ export function mountViewerSelection(
       const existing = items[index]!;
       if (isTargetSame(existing, target)) return;
       items = items.map((item, i) =>
-        i === index ? { ...target, comment: existing.comment } : item,
+        i === index
+          ? cloneSelectionItem({ ...target, ref: existing.ref })
+          : item,
       );
     } else {
-      items = [...items, { ...target, comment: "" }];
+      items = [...items, cloneSelectionItem({ ...target, ref: nextRef })];
+      nextRef += 1;
     }
-    sendError = null;
     notifySelectionsChanged();
     render();
     void syncModelContext();
@@ -1104,10 +1392,12 @@ export function mountViewerSelection(
     const next = items.filter((item) => item.locator !== locator);
     if (next.length === items.length) return;
     items = next;
-    sendError = null;
+    if (items.length === 0) {
+      nextRef = 1;
+    }
     notifySelectionsChanged();
     render();
-    void syncModelContext();
+    void syncModelContext(items.length === 0);
   }
 
   function toggleTarget(target: ViewerSelectionTarget): boolean {
@@ -1123,101 +1413,32 @@ export function mountViewerSelection(
 
   function setTargets(targets: readonly ViewerSelectionTarget[]): void {
     if (isDisposed()) return;
-    const commentByLocator = new Map(
-      items.map((item) => [item.locator, item.comment]),
-    );
+    const refByLocator = new Map(items.map((item) => [item.locator, item.ref]));
     const seen = new Set<string>();
     const next: ViewerSelectionItem[] = [];
     for (const target of targets) {
       if (seen.has(target.locator)) continue;
       seen.add(target.locator);
-      next.push({
-        ...target,
-        comment: commentByLocator.get(target.locator) ?? "",
-      });
+      const existingRef = refByLocator.get(target.locator);
+      const ref = existingRef ?? nextRef++;
+      next.push(cloneSelectionItem({ ...target, ref }));
     }
     items = next;
-    sendError = null;
+    if (items.length === 0) {
+      nextRef = 1;
+    }
     notifySelectionsChanged();
     render();
-    void syncModelContext();
-  }
-
-  function setComment(locator: string, comment: string): void {
-    if (isDisposed()) return;
-    const index = items.findIndex((item) => item.locator === locator);
-    if (index < 0) return;
-    const existing = items[index]!;
-    if (existing.comment === comment) return;
-    items = items.map((item, i) => (i === index ? { ...item, comment } : item));
-    sendError = null;
-    notifySelectionsChanged();
-    render();
-    void syncModelContext();
-  }
-
-  function setNote(nextNote: string): void {
-    if (isDisposed() || note === nextNote) return;
-    note = nextNote;
-    sendError = null;
-    render();
-    void syncModelContext();
+    void syncModelContext(items.length === 0);
   }
 
   function clear(): void {
-    if (isDisposed()) return;
-    const hadItems = items.length > 0;
-    const hadContent = hadItems || note.length > 0 || sendError !== null;
-    if (!hadContent) return;
+    if (isDisposed() || items.length === 0) return;
     items = [];
-    note = "";
-    sendError = null;
-    if (hadItems) {
-      notifySelectionsChanged();
-    }
+    nextRef = 1;
+    notifySelectionsChanged();
     render();
     void syncModelContext(true);
-  }
-
-  async function send(): Promise<boolean> {
-    if (isDisposed() || sending) return false;
-    const message = formatMessage(getPayload());
-    if (message.trim().length === 0) return false;
-
-    sending = true;
-    sendError = null;
-    render();
-
-    try {
-      await runtime.sendMessage(message);
-    } catch (error) {
-      if (isDisposed()) return false;
-      sending = false;
-      sendError = labels.sendError;
-      options.onSendError?.(error);
-      render();
-      return false;
-    }
-
-    if (isDisposed()) return true;
-    const hadItems = items.length > 0;
-    const wasPicking = picking;
-    sending = false;
-    items = [];
-    note = "";
-    sendError = null;
-    picking = false;
-    expanded = false;
-    updatePickingListeners();
-    if (wasPicking) {
-      strategy.onPickingChange?.(false);
-    }
-    if (hadItems) {
-      notifySelectionsChanged();
-    }
-    render();
-    await syncModelContext(true);
-    return true;
   }
 
   function syncDom(): void {
@@ -1231,32 +1452,149 @@ export function mountViewerSelection(
         changed = true;
         continue;
       }
-      if (!isTargetSame(item, entry.target)) {
+      const nextTarget: ViewerSelectionTarget = item.region
+        ? { ...entry.target, region: cloneRegion(item.region) }
+        : entry.target;
+      if (!isTargetSame(item, nextTarget)) {
         changed = true;
-        next.push({ ...entry.target, comment: item.comment });
+        next.push({ ...nextTarget, ref: item.ref });
       } else {
         next.push(item);
       }
     }
     if (changed) {
       items = next;
+      if (items.length === 0) {
+        nextRef = 1;
+      }
       notifySelectionsChanged();
       render();
-      void syncModelContext();
+      void syncModelContext(items.length === 0);
     } else {
       renderOverlay();
+    }
+  }
+
+  function applyCitationsDirective(directive: ViewerCitationsDirective): void {
+    if (disposed || directive.seq <= lastDirectiveSeq) return;
+    lastDirectiveSeq = directive.seq;
+
+    const domMap = strategy.type === "dom" ? queryDomTargets() : null;
+    const seenLocators = new Set<string>();
+    const deduped: ViewerCitationDirectiveItem[] = [];
+    for (const entry of directive.items) {
+      if (!entry.locator || seenLocators.has(entry.locator)) continue;
+      seenLocators.add(entry.locator);
+      deduped.push(entry);
+    }
+
+    const reservedRefs = new Set<number>();
+    for (const entry of deduped) {
+      if (
+        typeof entry.ref === "number" &&
+        Number.isInteger(entry.ref) &&
+        entry.ref > 0 &&
+        !reservedRefs.has(entry.ref)
+      ) {
+        reservedRefs.add(entry.ref);
+      }
+    }
+
+    const assignedRefs = new Set<number>();
+    let autoRef = 1;
+    function allocateRef(preferred?: number): number {
+      if (
+        typeof preferred === "number" &&
+        Number.isInteger(preferred) &&
+        preferred > 0 &&
+        !assignedRefs.has(preferred)
+      ) {
+        assignedRefs.add(preferred);
+        return preferred;
+      }
+      while (assignedRefs.has(autoRef) || reservedRefs.has(autoRef)) {
+        autoRef += 1;
+      }
+      const ref = autoRef;
+      assignedRefs.add(ref);
+      autoRef += 1;
+      return ref;
+    }
+
+    const nextItems: ViewerSelectionItem[] = [];
+    for (const entry of deduped) {
+      const domTarget = domMap?.get(entry.locator)?.target;
+      const label = entry.label ?? domTarget?.label ?? entry.locator;
+      const kind = entry.kind ?? domTarget?.kind;
+      const excerpt = entry.excerpt ?? domTarget?.excerpt;
+      const region = entry.region ? cloneRegion(entry.region) : undefined;
+      const ref = allocateRef(entry.ref);
+      nextItems.push({
+        ref,
+        locator: entry.locator,
+        label,
+        ...(kind !== undefined ? { kind } : {}),
+        ...(excerpt !== undefined ? { excerpt } : {}),
+        ...(region !== undefined ? { region } : {}),
+      });
+    }
+
+    items = nextItems;
+    nextRef =
+      nextItems.length > 0
+        ? Math.max(...nextItems.map((item) => item.ref)) + 1
+        : 1;
+
+    if (directive.expanded !== undefined) {
+      expanded = directive.expanded;
+      if (!expanded && picking) {
+        picking = false;
+        hoveredElement = null;
+        updatePickingListeners();
+        strategy.onPickingChange?.(false);
+      }
+    }
+
+    notifySelectionsChanged();
+    render();
+    void syncModelContext(items.length === 0);
+
+    if (typeof directive.focusLocator === "string") {
+      focusTarget(directive.focusLocator);
+    } else if (directive.focusLocator === undefined && nextItems.length > 0) {
+      focusTarget(nextItems[0]!.locator);
     }
   }
 
   const unsubscribeRuntime = runtime.subscribe?.((state) => {
     if (disposed) return;
     const nextRevision = readRevision(state) ?? readRevision(runtime.current);
+    const nextBundleCid =
+      readBundleCid(state) ?? readBundleCid(runtime.current);
+    const bundleChanged =
+      bundleCid !== null &&
+      nextBundleCid !== null &&
+      nextBundleCid !== bundleCid;
     const revisionChanged = nextRevision !== revision;
+    bundleCid = nextBundleCid;
     revision = nextRevision;
+
+    if (bundleChanged) {
+      clear();
+      return;
+    }
+
+    const directive =
+      readCitationsDirective(state) ?? readCitationsDirective(runtime.current);
+    if (directive && directive.seq > lastDirectiveSeq) {
+      applyCitationsDirective(directive);
+      return;
+    }
+
     if (strategy.type === "dom") {
       syncDom();
     }
-    if (revisionChanged && (items.length > 0 || note.trim().length > 0)) {
+    if (revisionChanged && items.length > 0) {
       void syncModelContext();
     }
   });
@@ -1268,6 +1606,10 @@ export function mountViewerSelection(
       clearTimeout(pulseTimer);
       pulseTimer = undefined;
     }
+    for (const timer of copiedTimers.values()) {
+      clearTimeout(timer);
+    }
+    copiedTimers.clear();
     updatePickingListeners();
     if (strategy.type === "dom") {
       win?.removeEventListener("resize", onViewportChange);
@@ -1280,6 +1622,11 @@ export function mountViewerSelection(
 
   render();
 
+  const initialDirective = readCitationsDirective(runtime.current);
+  if (initialDirective && initialDirective.seq > 0) {
+    applyCitationsDirective(initialDirective);
+  }
+
   return {
     getSnapshot,
     setPicking,
@@ -1288,10 +1635,8 @@ export function mountViewerSelection(
     addTarget,
     removeTarget,
     setTargets,
-    setComment,
-    setNote,
+    copyReference,
     clear,
-    send,
     syncDom,
     dispose,
   };

@@ -20,6 +20,31 @@ export interface ViewerBundleInfo {
   readonly description?: string;
 }
 
+export interface ViewerSelectionRegion {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  /** Coordinate unit relative to the anchor element's bounding box: "ratio" (0..1, default) or "px". */
+  readonly unit?: "ratio" | "px";
+}
+
+export interface ViewerCitationDirectiveItem {
+  readonly locator: string;
+  readonly ref?: number;
+  readonly label?: string;
+  readonly kind?: string;
+  readonly excerpt?: string;
+  readonly region?: ViewerSelectionRegion;
+}
+
+export interface ViewerCitationsDirective {
+  readonly seq: number;
+  readonly items: readonly ViewerCitationDirectiveItem[];
+  readonly expanded?: boolean;
+  readonly focusLocator?: string | null;
+}
+
 export interface ViewerSessionMeta {
   readonly revision: number;
   readonly confirmedCid: string;
@@ -29,6 +54,7 @@ export interface ViewerSessionMeta {
   readonly bundle: ViewerBundleInfo;
   readonly target: ViewerTargetInfo | null;
   readonly pendingDraft: ViewerPendingDraft | null;
+  readonly citations?: ViewerCitationsDirective | null;
 }
 
 export interface ViewerSessionState<Model = unknown> {

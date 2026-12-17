@@ -20,6 +20,8 @@ import type {
 import { pathsConflict, validateCardPreviewPath } from "./preview.js";
 import type {
   ViewerBundleInfo,
+  ViewerCitationDirectiveItem,
+  ViewerCitationsDirective,
   ViewerPendingDraft,
   ViewerSaveResult,
   ViewerSessionMeta,
@@ -40,6 +42,8 @@ import {
 
 export type {
   ViewerBundleInfo,
+  ViewerCitationDirectiveItem,
+  ViewerCitationsDirective,
   ViewerPendingDraft,
   ViewerSaveResult,
   ViewerSessionMeta,
@@ -138,6 +142,12 @@ export interface ViewerSaveOptions extends ViewerOperationOptions {
   readonly expectCid?: string;
 }
 
+export interface SetViewerCitationsOptions {
+  readonly items: readonly ViewerCitationDirectiveItem[];
+  readonly expanded?: boolean;
+  readonly focusLocator?: string | null;
+}
+
 /** Ports implemented by a host adapter; the session never accesses a CLI or Store directly. */
 export interface ViewerStorage {
   open(
@@ -215,6 +225,8 @@ export interface ViewerSession<Model = unknown> {
     bundleCid: string,
     options?: ViewerOperationOptions,
   ): Promise<ViewerSessionState<Model>>;
+  /** Push an Agent-driven citations/panel directive to the open View without bumping revision or dirty state. */
+  setCitations(options: SetViewerCitationsOptions): ViewerSessionState<Model>;
   subscribe(listener: (state: ViewerSessionState<Model>) => void): () => void;
   save(options?: ViewerSaveOptions): Promise<ViewerSaveResult>;
   close(options?: ViewerOperationOptions): Promise<ViewerSessionOutcome>;
@@ -339,6 +351,8 @@ export async function createViewerSession<Model>(
   let confirmedModel = structuredClone(model);
   let confirmedCid = currentBundle.cid;
   let revision = 0;
+  let citationsSeq = 0;
+  let currentCitations: ViewerCitationsDirective | null = null;
   let reportSequence = 0;
   let reportQueue: Promise<void> = Promise.resolve();
   let pendingReports = 0;
@@ -385,6 +399,46 @@ export async function createViewerSession<Model>(
     });
   }
 
+  function cloneCitationsDirective(
+    directive: ViewerCitationsDirective | null,
+  ): ViewerCitationsDirective | null {
+    if (directive === null) return null;
+    const items = Object.freeze(
+      directive.items.map((item) =>
+        Object.freeze({
+          locator: item.locator,
+          ...(item.ref !== undefined ? { ref: item.ref } : {}),
+          ...(item.label !== undefined ? { label: item.label } : {}),
+          ...(item.kind !== undefined ? { kind: item.kind } : {}),
+          ...(item.excerpt !== undefined ? { excerpt: item.excerpt } : {}),
+          ...(item.region !== undefined
+            ? {
+                region: Object.freeze({
+                  x: item.region.x,
+                  y: item.region.y,
+                  width: item.region.width,
+                  height: item.region.height,
+                  ...(item.region.unit !== undefined
+                    ? { unit: item.region.unit }
+                    : {}),
+                }),
+              }
+            : {}),
+        }),
+      ),
+    );
+    return Object.freeze({
+      seq: directive.seq,
+      items,
+      ...(directive.expanded !== undefined
+        ? { expanded: directive.expanded }
+        : {}),
+      ...(directive.focusLocator !== undefined
+        ? { focusLocator: directive.focusLocator }
+        : {}),
+    });
+  }
+
   function currentMeta(): ViewerSessionMeta {
     return Object.freeze({
       revision,
@@ -395,6 +449,7 @@ export async function createViewerSession<Model>(
       bundle: currentBundleInfo(),
       target: currentTarget(),
       pendingDraft: currentPendingDraft,
+      citations: cloneCitationsDirective(currentCitations),
     });
   }
 
@@ -1124,6 +1179,7 @@ export async function createViewerSession<Model>(
         confirmedModel = structuredClone(nextModel);
         confirmedCid = bundleCid;
         currentPendingDraft = null;
+        currentCitations = null;
         stagedDraft = undefined;
         if (targetUri !== null) {
           currentTargetBaseCid = bundleCid;
@@ -1133,6 +1189,23 @@ export async function createViewerSession<Model>(
         void scheduleReport();
         return state();
       });
+    },
+    setCitations(request) {
+      assertOpen();
+      citationsSeq += 1;
+      currentCitations = cloneCitationsDirective({
+        seq: citationsSeq,
+        items: request.items,
+        ...(request.expanded !== undefined
+          ? { expanded: request.expanded }
+          : {}),
+        ...(request.focusLocator !== undefined
+          ? { focusLocator: request.focusLocator }
+          : {}),
+      });
+      publish();
+      void scheduleReport();
+      return state();
     },
     subscribe(listener) {
       assertOpen();

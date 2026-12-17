@@ -2,8 +2,9 @@
 import type { McpAppModelContextParams } from "@ipab/mcp-apps-sdk/view";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  DEFAULT_VIEWER_SELECTION_LABELS,
   extractDomSelectionTarget,
-  formatSelectionFeedbackMessage,
+  formatCitationTag,
   formatSelectionModelContext,
   VIEWER_EXCERPT_ATTR,
   VIEWER_KIND_ATTR,
@@ -15,19 +16,23 @@ import {
   type ViewerSelectionRuntime,
 } from "../src/selection.js";
 
-function createMockRuntime(initialRevision = 1) {
+function createMockRuntime(
+  initialRevision = 1,
+  initialBundleCid = "bafy-test",
+) {
   let revision = initialRevision;
+  let bundleCid = initialBundleCid;
   const listeners = new Set<(state: unknown) => void>();
   const scheduleModelContext = vi.fn<
-    (params: McpAppModelContextParams | null) => Promise<void>
+    (
+      params: McpAppModelContextParams | null,
+      options?: { readonly debounceMs?: number },
+    ) => Promise<void>
   >(() => Promise.resolve());
-  const sendMessage = vi.fn<(text: string) => Promise<void>>(() =>
-    Promise.resolve(),
-  );
 
   const runtime: ViewerSelectionRuntime = {
     get current() {
-      return { meta: { revision, bundle: { cid: "bafy-test" } } };
+      return { meta: { revision, bundle: { cid: bundleCid } } };
     },
     subscribe(listener) {
       listeners.add(listener);
@@ -36,18 +41,26 @@ function createMockRuntime(initialRevision = 1) {
       };
     },
     scheduleModelContext,
-    sendMessage,
   };
 
   function emitRevision(nextRevision: number): void {
     revision = nextRevision;
-    const state = { meta: { revision } };
+    const state = { meta: { revision, bundle: { cid: bundleCid } } };
     for (const listener of [...listeners]) {
       listener(state);
     }
   }
 
-  return { runtime, scheduleModelContext, sendMessage, emitRevision };
+  function emitBundle(nextBundleCid: string, nextRevision = 0): void {
+    bundleCid = nextBundleCid;
+    revision = nextRevision;
+    const state = { meta: { revision, bundle: { cid: bundleCid } } };
+    for (const listener of [...listeners]) {
+      listener(state);
+    }
+  }
+
+  return { runtime, scheduleModelContext, emitRevision, emitBundle };
 }
 
 function getShadow(): ShadowRoot {
@@ -56,6 +69,13 @@ function getShadow(): ShadowRoot {
     throw new Error("Selection Shadow DOM host not found");
   }
   return host.shadowRoot;
+}
+
+function stubClipboard(writeText: (text: string) => Promise<void>): void {
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
 }
 
 afterEach(() => {
@@ -101,81 +121,197 @@ describe("selection-protocol helpers", { tags: ["unit"] }, () => {
     });
   });
 
-  it("formats model context and feedback messages cleanly", () => {
+  it("formats [1]/[2] citation tags and model context cleanly", () => {
+    expect(formatCitationTag(1)).toBe("[1]");
+    expect(formatCitationTag(12)).toBe("[12]");
+    expect(DEFAULT_VIEWER_SELECTION_LABELS.pickedCount(0)).toBe("Citations");
+    expect(DEFAULT_VIEWER_SELECTION_LABELS.pickedCount(3)).toBe("3 cited");
+
     expect(
-      formatSelectionModelContext({ revision: 1, note: "   ", items: [] }),
+      formatSelectionModelContext({
+        revision: 1,
+        bundleCid: "bafy-empty",
+        items: [],
+      }),
     ).toBeNull();
-    expect(
-      formatSelectionFeedbackMessage({ revision: 1, note: "  ", items: [] }),
-    ).toBe("");
 
-    const noteOnlyCtx = formatSelectionModelContext({
-      revision: null,
-      note: "Check spacing",
-      items: [],
-    });
-    expect(noteOnlyCtx?.content?.[0]?.text).toContain(
-      "Viewer selection context",
-    );
-    expect(noteOnlyCtx?.content?.[0]?.text).toContain("Note: Check spacing");
-    expect(noteOnlyCtx?.structuredContent).toEqual({
-      revision: null,
-      note: "Check spacing",
-      selections: [],
-    });
+    const items = [
+      {
+        ref: 1,
+        locator: "slide:1/title",
+        label: "Title",
+        kind: "heading",
+        excerpt: "Q4 Review",
+      },
+      {
+        ref: 2,
+        locator: "slide:1/chart",
+        label: "Revenue Chart",
+      },
+    ];
 
-    const payload = {
+    const withRevAndBundle = formatSelectionModelContext({
       revision: 4,
-      note: "Overall polish",
-      items: [
+      bundleCid: "bafy-v1",
+      items,
+    });
+    expect(withRevAndBundle?.content?.[0]?.text).toBe(
+      [
+        "Viewer citations (revision 4, bundle bafy-v1):",
+        "[1] Title [heading] (slide:1/title)",
+        "   Excerpt: Q4 Review",
+        "[2] Revenue Chart (slide:1/chart)",
+      ].join("\n"),
+    );
+    expect(withRevAndBundle?.structuredContent).toEqual({
+      revision: 4,
+      bundleCid: "bafy-v1",
+      citations: [
         {
+          ref: 1,
+          tag: "[1]",
           locator: "slide:1/title",
           label: "Title",
           kind: "heading",
           excerpt: "Q4 Review",
-          comment: "Make shorter",
         },
         {
+          ref: 2,
+          tag: "[2]",
           locator: "slide:1/chart",
           label: "Revenue Chart",
-          comment: "",
         },
       ],
-    };
-
-    const ctx = formatSelectionModelContext(payload);
-    expect(ctx?.content?.[0]?.text).toContain("revision 4");
-    expect(ctx?.content?.[0]?.text).toContain(
-      "1. Title [heading] (slide:1/title)",
-    );
-    expect(ctx?.content?.[0]?.text).toContain("Excerpt: Q4 Review");
-    expect(ctx?.content?.[0]?.text).toContain("Comment: Make shorter");
-    expect(ctx?.content?.[0]?.text).toContain(
-      "2. Revenue Chart (slide:1/chart)",
-    );
-    expect(ctx?.content?.[0]?.text).toContain("Note: Overall polish");
-
-    const msg = formatSelectionFeedbackMessage(payload);
-    expect(msg).toContain("Feedback (revision 4):");
-    expect(msg).toContain("1. Title [heading] (slide:1/title)");
-    expect(msg).toContain("Comment: Make shorter");
-    expect(msg).toContain("Note: Overall polish");
-
-    const noRevMsg = formatSelectionFeedbackMessage({
-      revision: null,
-      note: "Just a note",
-      items: [],
     });
-    expect(noRevMsg).toBe("Feedback:\nNote: Just a note");
+
+    const revOnly = formatSelectionModelContext({
+      revision: 4,
+      bundleCid: null,
+      items: [items[1]!],
+    });
+    expect(revOnly?.content?.[0]?.text).toBe(
+      [
+        "Viewer citations (revision 4):",
+        "[2] Revenue Chart (slide:1/chart)",
+      ].join("\n"),
+    );
+    expect(revOnly?.structuredContent).toEqual({
+      revision: 4,
+      bundleCid: null,
+      citations: [
+        {
+          ref: 2,
+          tag: "[2]",
+          locator: "slide:1/chart",
+          label: "Revenue Chart",
+        },
+      ],
+    });
+
+    const bundleOnly = formatSelectionModelContext({
+      revision: null,
+      bundleCid: "bafy-only",
+      items: [items[1]!],
+    });
+    expect(bundleOnly?.content?.[0]?.text).toBe(
+      [
+        "Viewer citations (bundle bafy-only):",
+        "[2] Revenue Chart (slide:1/chart)",
+      ].join("\n"),
+    );
+    expect(bundleOnly?.structuredContent).toEqual({
+      revision: null,
+      bundleCid: "bafy-only",
+      citations: [
+        {
+          ref: 2,
+          tag: "[2]",
+          locator: "slide:1/chart",
+          label: "Revenue Chart",
+        },
+      ],
+    });
+
+    const neither = formatSelectionModelContext({
+      revision: null,
+      bundleCid: null,
+      items: [items[1]!],
+    });
+    expect(neither?.content?.[0]?.text).toBe(
+      ["Viewer citations:", "[2] Revenue Chart (slide:1/chart)"].join("\n"),
+    );
+    expect(neither?.structuredContent).toEqual({
+      revision: null,
+      bundleCid: null,
+      citations: [
+        {
+          ref: 2,
+          tag: "[2]",
+          locator: "slide:1/chart",
+          label: "Revenue Chart",
+        },
+      ],
+    });
+
+    const withRegions = formatSelectionModelContext({
+      revision: null,
+      bundleCid: null,
+      items: [
+        {
+          ref: 2,
+          locator: "slide:1/chart",
+          label: "Revenue Chart",
+          region: { x: 0.1, y: 0.25, width: 0.5, height: 0.3 },
+        },
+        {
+          ref: 3,
+          locator: "canvas:main",
+          label: "Diagram",
+          kind: "canvas",
+          region: { x: 10.4, y: 19.6, width: 120.2, height: 79.8, unit: "px" },
+        },
+      ],
+    });
+    expect(withRegions?.content?.[0]?.text).toBe(
+      [
+        "Viewer citations:",
+        "[2] Revenue Chart (slide:1/chart) @ (0.10, 0.25, 0.50x0.30)",
+        "[3] Diagram [canvas] (canvas:main) @ (10, 20, 120x80px)",
+      ].join("\n"),
+    );
+    expect(withRegions?.structuredContent).toEqual({
+      revision: null,
+      bundleCid: null,
+      citations: [
+        {
+          ref: 2,
+          tag: "[2]",
+          locator: "slide:1/chart",
+          label: "Revenue Chart",
+          region: { x: 0.1, y: 0.25, width: 0.5, height: 0.3 },
+        },
+        {
+          ref: 3,
+          tag: "[3]",
+          locator: "canvas:main",
+          label: "Diagram",
+          kind: "canvas",
+          region: { x: 10.4, y: 19.6, width: 120.2, height: 79.8, unit: "px" },
+        },
+      ],
+    });
   });
 });
 
 describe("mountViewerSelection (DOM strategy)", { tags: ["unit"] }, () => {
-  it("supports floating toggle, picking hover/click, nested parent picking, Esc exit, comments, send-and-clear, and failure preservation", async () => {
+  it("opens panel and enters picking on FAB click, shows [1]/[2] badges, usage hint, clipboard copy feedback, locate/remove/clear, and Escape", async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn(() => Promise.resolve());
+    stubClipboard(writeText);
+
     const mock = createMockRuntime(2);
     const onPickingChange = vi.fn();
     const onSelectionsChange = vi.fn();
-    const onSendError = vi.fn();
 
     const root = document.createElement("main");
     root.innerHTML = `
@@ -200,11 +336,9 @@ describe("mountViewerSelection (DOM strategy)", { tags: ["unit"] }, () => {
       },
       position: "bottom-left",
       labels: {
-        togglePanel: "选择",
-        send: "发送反馈",
-        sendError: "发送失败",
+        togglePanel: "引用",
+        copiedReference: "已复制",
       },
-      onSendError,
     });
 
     const shadow = getShadow();
@@ -221,17 +355,16 @@ describe("mountViewerSelection (DOM strategy)", { tags: ["unit"] }, () => {
     const closeBtn = shadow.querySelector<HTMLButtonElement>(
       '[data-action="close"]',
     )!;
-    const sendBtn = shadow.querySelector<HTMLButtonElement>(
-      '[data-action="send"]',
-    )!;
-    const noteInput = shadow.querySelector<HTMLInputElement>(
-      '[data-field="note"]',
+    const usageHint = shadow.querySelector<HTMLDivElement>(
+      '[data-role="usage-hint"]',
     )!;
 
-    // Verify i18n labels applied
-    expect(fab.getAttribute("aria-label")).toBe("选择");
-    expect(sendBtn.getAttribute("aria-label")).toBe("发送反馈");
+    // No composer or send button in citation-only mode
+    expect(shadow.querySelector('[data-action="send"]')).toBeNull();
+    expect(shadow.querySelector('[data-field="comment"]')).toBeNull();
+    expect(fab.getAttribute("aria-label")).toBe("引用");
     expect(panel.hidden).toBe(true);
+    expect(usageHint.hidden).toBe(true);
 
     // Outside picking mode: clicks on DOM targets are NOT intercepted
     heading.dispatchEvent(
@@ -240,16 +373,21 @@ describe("mountViewerSelection (DOM strategy)", { tags: ["unit"] }, () => {
     expect(normalClickSpy).toHaveBeenCalledTimes(1);
     expect(controller.getSnapshot().items).toHaveLength(0);
 
-    // Toggle panel open via FAB
+    // Clicking FAB opens panel AND immediately enters picking mode
     fab.click();
     expect(panel.hidden).toBe(false);
     expect(controller.getSnapshot().expanded).toBe(true);
-
-    // Enter picking mode via pick glyph button
-    pickBtn.click();
     expect(controller.getSnapshot().picking).toBe(true);
     expect(fab.getAttribute("data-picking")).toBe("true");
     expect(onPickingChange).toHaveBeenCalledWith(true);
+    expect(shadow.querySelector(".count")?.textContent).toBe("Citations");
+
+    // Pick button toggles picking independently while keeping panel open
+    pickBtn.click();
+    expect(controller.getSnapshot().picking).toBe(false);
+    expect(controller.getSnapshot().expanded).toBe(true);
+    pickBtn.click();
+    expect(controller.getSnapshot().picking).toBe(true);
 
     // Hover nested heading -> hover overlay + parent up-arrow button appear
     heading.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
@@ -258,13 +396,14 @@ describe("mountViewerSelection (DOM strategy)", { tags: ["unit"] }, () => {
     );
     expect(parentBtn).not.toBeNull();
 
-    // Click parent button -> selects parent section
+    // Click parent button -> selects parent section as [1]
     parentBtn!.click();
-    expect(controller.getSnapshot().items.map((i) => i.locator)).toEqual([
-      "sec-1",
-    ]);
+    expect(
+      controller.getSnapshot().items.map((i) => [i.ref, i.locator]),
+    ).toEqual([[1, "sec-1"]]);
+    expect(usageHint.hidden).toBe(false);
 
-    // Alt+Click on nested heading -> toggles parent section (removes sec-1)
+    // Alt+Click on nested heading -> toggles parent section off and resets numbering
     heading.dispatchEvent(
       new MouseEvent("click", {
         bubbles: true,
@@ -273,48 +412,78 @@ describe("mountViewerSelection (DOM strategy)", { tags: ["unit"] }, () => {
       }),
     );
     expect(controller.getSnapshot().items).toHaveLength(0);
+    expect(usageHint.hidden).toBe(true);
+    expect(mock.scheduleModelContext).toHaveBeenLastCalledWith(null, {
+      debounceMs: 0,
+    });
 
-    // Normal click in picking mode -> selects heading & blocks underlying listener
+    // Normal click in picking mode -> selects heading ([1]) & para ([2])
     heading.dispatchEvent(
       new MouseEvent("click", { bubbles: true, cancelable: true }),
     );
-    expect(normalClickSpy).toHaveBeenCalledTimes(1); // still 1, prevented!
+    expect(normalClickSpy).toHaveBeenCalledTimes(1);
     para.dispatchEvent(
       new MouseEvent("click", { bubbles: true, cancelable: true }),
     );
-    expect(controller.getSnapshot().items.map((i) => i.locator)).toEqual([
-      "sec-1/h1",
-      "p-2",
+    expect(
+      controller.getSnapshot().items.map((i) => [i.ref, i.locator]),
+    ).toEqual([
+      [1, "sec-1/h1"],
+      [2, "p-2"],
     ]);
+    expect(usageHint.hidden).toBe(false);
+    expect(usageHint.textContent).toBe(
+      DEFAULT_VIEWER_SELECTION_LABELS.usageHint,
+    );
+
+    // Overlay badges and row badges display [1], [2]
+    const overlayBadges = [...shadow.querySelectorAll(".box-ref-badge")].map(
+      (el) => el.textContent,
+    );
+    expect(overlayBadges).toEqual(["[1]", "[2]"]);
+    const rowBadges = [...shadow.querySelectorAll(".ref-badge")].map(
+      (el) => el.textContent,
+    );
+    expect(rowBadges).toEqual(["[1]", "[2]"]);
 
     const badge = shadow.querySelector<HTMLSpanElement>(".badge")!;
     expect(badge.hidden).toBe(false);
     expect(badge.textContent).toBe("2");
+    expect(shadow.querySelector(".count")?.textContent).toBe("2 cited");
 
-    // Edit comment on first item and overall note via DOM inputs
-    const commentInput = shadow.querySelector<HTMLInputElement>(
-      '[data-locator="sec-1/h1"] [data-field="comment"]',
+    // Clicking item row copies [1] to clipboard and shows brief copied feedback
+    const copyBtn = shadow.querySelector<HTMLButtonElement>(
+      '[data-locator="sec-1/h1"] [data-action="copy"]',
     )!;
-    commentInput.value = "Tighten wording";
-    commentInput.dispatchEvent(new Event("input", { bubbles: true }));
+    copyBtn.click();
+    await Promise.resolve();
+    expect(writeText).toHaveBeenLastCalledWith("[1]");
+    expect(copyBtn.getAttribute("data-copied")).toBe("true");
+    expect(copyBtn.title).toBe("已复制");
+    const copiedPill = copyBtn.querySelector<HTMLSpanElement>(".copied-pill")!;
+    expect(copiedPill.hidden).toBe(false);
 
-    noteInput.value = "Keep tone concise";
-    noteInput.dispatchEvent(new Event("input", { bubbles: true }));
+    // After timeout, copied feedback reverts cleanly
+    vi.advanceTimersByTime(1250);
+    expect(copyBtn.getAttribute("data-copied")).toBeNull();
+    expect(copiedPill.hidden).toBe(true);
+    expect(copyBtn.title).toBe("Copy [1]");
 
-    expect(mock.scheduleModelContext).toHaveBeenCalled();
-
-    // Focus/locate target triggers scrollIntoView and pulse box
+    // Clicking Locate button scrolls and pulses target
     const scrollIntoView = vi.fn();
     Object.defineProperty(heading, "scrollIntoView", {
       configurable: true,
       value: scrollIntoView,
     });
-    const focusBtn = shadow.querySelector<HTMLButtonElement>(
-      '[data-locator="sec-1/h1"] [data-action="focus"]',
-    )!;
-    focusBtn.click();
+    shadow
+      .querySelector<HTMLButtonElement>(
+        '[data-locator="sec-1/h1"] [data-action="focus"]',
+      )!
+      .click();
     expect(scrollIntoView).toHaveBeenCalledTimes(1);
     expect(shadow.querySelector(".box-pulse")).not.toBeNull();
+    vi.advanceTimersByTime(950);
+    expect(shadow.querySelector(".box-pulse")).toBeNull();
 
     // Escape exits picking mode
     document.dispatchEvent(
@@ -325,60 +494,36 @@ describe("mountViewerSelection (DOM strategy)", { tags: ["unit"] }, () => {
       }),
     );
     expect(controller.getSnapshot().picking).toBe(false);
-    expect(onPickingChange).toHaveBeenLastCalledWith(false);
 
-    // Re-enter picking to verify send() turns it off on success
-    controller.setPicking(true);
-
-    // Send failure preserves state and displays concise error
-    mock.sendMessage.mockRejectedValueOnce(new Error("host offline"));
-    const failed = await controller.send();
-    expect(failed).toBe(false);
-    expect(onSendError).toHaveBeenCalledTimes(1);
-    expect(controller.getSnapshot().items).toHaveLength(2);
-    expect(controller.getSnapshot().note).toBe("Keep tone concise");
-    expect(shadow.querySelector(".error")?.textContent).toBe("发送失败");
-
-    // Send success clears items, comments, note, turns off picking, collapses panel, clears model context
-    const sent = await controller.send();
-    expect(sent).toBe(true);
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(
-      expect.stringContaining("1. Main Heading [heading] (sec-1/h1)"),
-    );
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(
-      expect.stringContaining("Comment: Tighten wording"),
-    );
-    expect(mock.sendMessage).toHaveBeenLastCalledWith(
-      expect.stringContaining("Note: Keep tone concise"),
-    );
-    expect(controller.getSnapshot()).toEqual({
-      picking: false,
-      expanded: false,
-      revision: 2,
-      note: "",
-      items: [],
-    });
+    // Clear button clears all citations and syncs null immediately
+    clearBtn.click();
+    expect(controller.getSnapshot().items).toHaveLength(0);
+    expect(usageHint.hidden).toBe(true);
     expect(mock.scheduleModelContext).toHaveBeenLastCalledWith(null, {
       debounceMs: 0,
     });
 
-    // Empty send returns false
-    expect(await controller.send()).toBe(false);
+    // Closing panel via FAB turns off picking mode
+    controller.setPicking(true);
+    fab.click();
+    expect(panel.hidden).toBe(true);
+    expect(controller.getSnapshot().expanded).toBe(false);
+    expect(controller.getSnapshot().picking).toBe(false);
 
-    // Close & clear buttons
-    controller.setExpanded(true);
-    controller.setNote("temp");
-    clearBtn.click();
-    expect(controller.getSnapshot().note).toBe("");
+    // Closing panel via closeBtn also turns off picking mode
+    fab.click();
+    expect(controller.getSnapshot().expanded).toBe(true);
+    expect(controller.getSnapshot().picking).toBe(true);
     closeBtn.click();
     expect(controller.getSnapshot().expanded).toBe(false);
+    expect(controller.getSnapshot().picking).toBe(false);
 
     controller.dispose();
     controller.dispose(); // idempotent
     expect(document.querySelector("[data-ipab-selection-host]")).toBeNull();
   });
 
-  it("syncs DOM targets on runtime revision change: updates labels/excerpts and prunes removed targets", () => {
+  it("syncs DOM targets on runtime revision change: preserves citation refs, updates labels, and prunes removed targets", () => {
     const mock = createMockRuntime(1);
     const root = document.createElement("div");
     root.innerHTML = `
@@ -393,10 +538,8 @@ describe("mountViewerSelection (DOM strategy)", { tags: ["unit"] }, () => {
     });
 
     controller.addTarget({ locator: "a", label: "Alpha" });
-    controller.setComment("a", "Keep this comment");
     controller.addTarget({ locator: "b", label: "Beta" });
 
-    // Agent edits DOM: renames "a" and deletes "b"
     const aEl = root.querySelector('[data-ipab-target="a"]')!;
     aEl.setAttribute("data-ipab-label", "Alpha Updated");
     root.querySelector('[data-ipab-target="b"]')!.remove();
@@ -405,20 +548,65 @@ describe("mountViewerSelection (DOM strategy)", { tags: ["unit"] }, () => {
 
     const snap = controller.getSnapshot();
     expect(snap.revision).toBe(2);
+    expect(snap.bundleCid).toBe("bafy-test");
     expect(snap.items).toEqual([
       {
+        ref: 1,
         locator: "a",
         label: "Alpha Updated",
-        comment: "Keep this comment",
       },
     ]);
+    const lastCall = mock.scheduleModelContext.mock.calls.at(-1);
+    expect(lastCall?.[0]?.structuredContent).toEqual({
+      revision: 2,
+      bundleCid: "bafy-test",
+      citations: [
+        {
+          ref: 1,
+          tag: "[1]",
+          locator: "a",
+          label: "Alpha Updated",
+        },
+      ],
+    });
+
+    // Switching bundle.cid (e.g. load_bundle) auto-clears citations and syncs null immediately
+    mock.emitBundle("bafy-v2", 0);
+    const afterSwitch = controller.getSnapshot();
+    expect(afterSwitch.bundleCid).toBe("bafy-v2");
+    expect(afterSwitch.revision).toBe(0);
+    expect(afterSwitch.items).toEqual([]);
+    expect(mock.scheduleModelContext).toHaveBeenLastCalledWith(null, {
+      debounceMs: 0,
+    });
+
+    // Picking again after bundle switch restarts citation numbering at [1] with new bundleCid
+    controller.addTarget({ locator: "a", label: "Alpha Updated" });
+    expect(controller.getSnapshot().items[0]?.ref).toBe(1);
+    expect(
+      mock.scheduleModelContext.mock.calls.at(-1)?.[0]?.structuredContent,
+    ).toEqual({
+      revision: 0,
+      bundleCid: "bafy-v2",
+      citations: [
+        {
+          ref: 1,
+          tag: "[1]",
+          locator: "a",
+          label: "Alpha Updated",
+        },
+      ],
+    });
 
     controller.dispose();
   });
 });
 
 describe("mountViewerSelection (Custom strategy)", { tags: ["unit"] }, () => {
-  it("supports custom callbacks, controller mutations, comment preservation, and send-and-clear", async () => {
+  it("supports custom callbacks, stable [N] numbering, copyReference by ref or locator, and clear", async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    stubClipboard(writeText);
+
     const mock = createMockRuntime(5);
     const onPickingChange = vi.fn();
     const onFocusTarget = vi.fn();
@@ -445,9 +633,8 @@ describe("mountViewerSelection (Custom strategy)", { tags: ["unit"] }, () => {
       controller.toggleTarget({ locator: "node-1", label: "Node 1" }),
     ).toBe(false);
 
-    // addTarget upsert preserves comment
+    // addTarget upsert preserves ref number
     controller.addTarget({ locator: "node-1", label: "Node 1", kind: "box" });
-    controller.setComment("node-1", "Resize wider");
     controller.addTarget({
       locator: "node-1",
       label: "Node 1 Renamed",
@@ -455,14 +642,14 @@ describe("mountViewerSelection (Custom strategy)", { tags: ["unit"] }, () => {
     });
     expect(controller.getSnapshot().items).toEqual([
       {
+        ref: 1,
         locator: "node-1",
         label: "Node 1 Renamed",
         kind: "box",
-        comment: "Resize wider",
       },
     ]);
 
-    // setTargets preserves surviving comments and deduplicates
+    // setTargets preserves surviving refs and deduplicates
     controller.setTargets([
       { locator: "node-1", label: "Node 1 Final", kind: "box" },
       { locator: "node-1", label: "Duplicate Ignored" },
@@ -470,46 +657,61 @@ describe("mountViewerSelection (Custom strategy)", { tags: ["unit"] }, () => {
     ]);
     expect(controller.getSnapshot().items).toEqual([
       {
+        ref: 1,
         locator: "node-1",
         label: "Node 1 Final",
         kind: "box",
-        comment: "Resize wider",
       },
       {
+        ref: 2,
         locator: "node-2",
         label: "Node 2",
-        comment: "",
       },
     ]);
 
-    // Locate button triggers custom onFocusTarget
+    // Removing [1] keeps [2] stable
+    expect(await controller.copyReference(2)).toBe(true);
+    expect(writeText).toHaveBeenLastCalledWith("[2]");
+    expect(await controller.copyReference("missing")).toBe(false);
+
+    controller.removeTarget("node-1");
+    expect(controller.getSnapshot().items).toEqual([
+      {
+        ref: 2,
+        locator: "node-2",
+        label: "Node 2",
+      },
+    ]);
+
+    // Locate & Remove buttons
     controller.setExpanded(true);
     const shadow = getShadow();
     shadow
       .querySelector<HTMLButtonElement>(
-        '[data-locator="node-1"] [data-action="focus"]',
+        '[data-locator="node-2"] [data-action="focus"]',
       )!
       .click();
-    expect(onFocusTarget).toHaveBeenCalledWith("node-1");
+    expect(onFocusTarget).toHaveBeenCalledWith("node-2");
 
-    // Remove button removes single item
     shadow
       .querySelector<HTMLButtonElement>(
         '[data-locator="node-2"] [data-action="remove"]',
       )!
       .click();
-    expect(controller.getSnapshot().items).toHaveLength(1);
+    expect(controller.getSnapshot().items).toHaveLength(0);
+    expect(mock.scheduleModelContext).toHaveBeenLastCalledWith(null, {
+      debounceMs: 0,
+    });
+
+    // Adding after emptying resets numbering back to 1
+    controller.addTarget({ locator: "node-3", label: "Node 3" });
+    expect(controller.getSnapshot().items[0]?.ref).toBe(1);
 
     // syncDom is a safe no-op in custom strategy
     controller.syncDom();
 
-    // Send & clear
-    controller.setNote("Apply layout fix");
-    expect(await controller.send()).toBe(true);
+    controller.clear();
     expect(controller.getSnapshot().items).toEqual([]);
-    expect(controller.getSnapshot().note).toBe("");
-    expect(controller.getSnapshot().picking).toBe(false);
-    expect(controller.getSnapshot().expanded).toBe(false);
     expect(mock.scheduleModelContext).toHaveBeenLastCalledWith(null, {
       debounceMs: 0,
     });
@@ -517,16 +719,9 @@ describe("mountViewerSelection (Custom strategy)", { tags: ["unit"] }, () => {
     controller.dispose();
   });
 
-  it("handles edge cases: idempotent mutations, concurrent send guard, viewport resize/scroll, pulse timeout, and post-dispose safety", async () => {
+  it("handles edge cases: clipboard errors/unavailable, idempotent mutations, viewport resize/scroll, DOM root fallback, and post-dispose safety", async () => {
     vi.useFakeTimers();
-    let resolveSend!: () => void;
     const mock = createMockRuntime(1);
-    mock.sendMessage.mockImplementationOnce(
-      () =>
-        new Promise<void>((resolve) => {
-          resolveSend = resolve;
-        }),
-    );
 
     const root = document.createElement("div");
     root.innerHTML = `
@@ -545,15 +740,21 @@ describe("mountViewerSelection (Custom strategy)", { tags: ["unit"] }, () => {
     controller.setExpanded(false);
     controller.clear();
     controller.removeTarget("missing");
-    controller.setComment("missing", "noop");
-    controller.setNote("");
 
     controller.addTarget({ locator: "x", label: "Item X" });
     controller.addTarget({ locator: "x", label: "Item X" }); // identical no-op
-    controller.setComment("x", "Note 1");
-    controller.setComment("x", "Note 1"); // unchanged no-op
 
-    // Hover non-target and text node inside target, plus viewport resize/scroll
+    // Clipboard failure & missing clipboard fall back gracefully
+    stubClipboard(() => Promise.reject(new Error("denied")));
+    expect(await controller.copyReference("x")).toBe(false);
+
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+    expect(await controller.copyReference("x")).toBe(false);
+
+    // Hover non-target, outside root, and inner node; Alt+Click without parent falls back to self
     controller.setPicking(true);
     controller.setExpanded(true);
     const outside = document.createElement("div");
@@ -567,7 +768,6 @@ describe("mountViewerSelection (Custom strategy)", { tags: ["unit"] }, () => {
     );
     const innerSpan = root.querySelector("span")!;
     innerSpan.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
-    // Alt+Click on top-level target with no parent falls back to self
     innerSpan.dispatchEvent(
       new MouseEvent("click", {
         bubbles: true,
@@ -589,96 +789,469 @@ describe("mountViewerSelection (Custom strategy)", { tags: ["unit"] }, () => {
     const host = document.querySelector("[data-ipab-selection-host]")!;
     host.dispatchEvent(new MouseEvent("click", { bubbles: true }));
 
-    // Focus target pulse timer expires
-    const shadow = getShadow();
-    shadow
-      .querySelector<HTMLButtonElement>(
-        '[data-locator="x"] [data-action="focus"]',
-      )!
-      .click();
-    expect(shadow.querySelector(".box-pulse")).not.toBeNull();
-    vi.advanceTimersByTime(950);
-    expect(shadow.querySelector(".box-pulse")).toBeNull();
-
-    // Concurrent send() returns false while in flight
-    const firstSend = controller.send();
-    expect(await controller.send()).toBe(false);
-    resolveSend();
-    expect(await firstSend).toBe(true);
-
-    // Clear with items & kind toggling on existing row
+    // Kind pill toggling on existing row & re-copy timer reset
+    stubClipboard(() => Promise.resolve());
     controller.addTarget({ locator: "x", label: "Item X", kind: "card" });
-    controller.addTarget({ locator: "x", label: "Item X" }); // removes kind pill
-    controller.addTarget({ locator: "x", label: "Item X", kind: "section" }); // restores kind pill
-    controller.clear();
+    expect(await controller.copyReference("x")).toBe(true);
+    expect(await controller.copyReference("x")).toBe(true);
+    controller.addTarget({ locator: "x", label: "Item X" });
+    controller.addTarget({ locator: "x", label: "Item X", kind: "section" });
+    controller.setTargets([]);
     expect(controller.getSnapshot().items).toHaveLength(0);
 
-    // Revision update with note-only still syncs model context
-    controller.setNote("Note only");
-    mock.emitRevision(9);
-
-    // Dispose mid-flight on send() resolve and reject
-    let resolveMid!: () => void;
-    mock.sendMessage.mockImplementationOnce(
-      () =>
-        new Promise<void>((resolve) => {
-          resolveMid = resolve;
-        }),
-    );
-    const midPromise = controller.send();
+    // Dispose cleans up and makes subsequent calls safe no-ops
     controller.dispose();
-    resolveMid();
-    expect(await midPromise).toBe(true);
-
-    // Post-dispose safety
     controller.setPicking(true);
     controller.setExpanded(true);
     controller.addTarget({ locator: "y", label: "Y" });
     controller.removeTarget("x");
     expect(controller.toggleTarget({ locator: "y", label: "Y" })).toBe(false);
+    expect(await controller.copyReference("y")).toBe(false);
     controller.setTargets([{ locator: "y", label: "Y" }]);
-    controller.setComment("x", "z");
-    controller.setNote("z");
     controller.clear();
     controller.syncDom();
-    expect(await controller.send()).toBe(false);
 
-    // Dispose mid-flight on send() reject
-    let rejectMid!: (err: Error) => void;
-    mock.sendMessage.mockImplementationOnce(
-      () =>
-        new Promise<void>((_resolve, reject) => {
-          rejectMid = reject;
-        }),
-    );
-    const c2 = mountViewerSelection(mock.runtime, {
-      strategy: { type: "custom" },
-    });
-    c2.setNote("will reject");
-    const midReject = c2.send();
-    c2.dispose();
-    rejectMid(new Error("aborted"));
-    expect(await midReject).toBe(false);
-
-    // DOM strategy with default root (document), syncDom no-op, focus missing element, and send button click
+    // DOM strategy with default root (document), failing scheduleModelContext, NaN revision, and all DOM targets removed
+    const listeners = new Set<(state: unknown) => void>();
     const minimalRuntime: ViewerSelectionRuntime = {
+      current: { meta: { revision: Number.NaN } },
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
       scheduleModelContext: vi.fn(() => Promise.reject(new Error("sync fail"))),
-      sendMessage: vi.fn(() => Promise.resolve()),
     };
-    const c3 = mountViewerSelection(minimalRuntime, {
+
+    const elA = document.createElement("div");
+    elA.setAttribute("data-ipab-target", "a");
+    elA.setAttribute("data-ipab-label", "Alpha");
+    const textNode = document.createTextNode("Alpha");
+    elA.appendChild(textNode);
+    document.body.appendChild(elA);
+
+    const c2 = mountViewerSelection(minimalRuntime, {
       strategy: { type: "dom" },
     });
-    c3.setExpanded(true);
-    c3.addTarget({ locator: "missing-el", label: "Missing" });
-    const shadow3 = getShadow();
-    shadow3
+    expect(c2.getSnapshot().revision).toBeNull();
+    c2.setPicking(true);
+    textNode.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+    textNode.dispatchEvent(
+      new MouseEvent("click", { bubbles: true, cancelable: true }),
+    );
+    expect(c2.getSnapshot().items).toHaveLength(1);
+
+    // Focus missing element is safe
+    c2.addTarget({ locator: "missing-el", label: "Missing" });
+    c2.setExpanded(true);
+    const shadow2 = getShadow();
+    shadow2
       .querySelector<HTMLButtonElement>(
         '[data-locator="missing-el"] [data-action="focus"]',
       )!
       .click();
-    shadow3.querySelector<HTMLButtonElement>('[data-action="send"]')!.click();
-    await Promise.resolve();
-    c3.syncDom();
-    c3.dispose();
+    c2.syncDom();
+
+    // Removing all DOM targets prunes citations on subscriber update
+    elA.remove();
+    for (const listener of listeners) {
+      listener({ meta: null });
+    }
+    expect(c2.getSnapshot().items).toHaveLength(0);
+    c2.dispose();
   });
 });
+
+describe("Agent-driven citations directives", { tags: ["unit"] }, () => {
+  it("applies meta.citations on mount and live updates with DOM enrichment, explicit refs, panel control, and focus/scroll", () => {
+    const root = document.createElement("div");
+    root.innerHTML = `
+      <section data-ipab-target="sec-1" data-ipab-label="Section One" data-ipab-kind="section" data-ipab-excerpt="First section text"></section>
+      <p data-ipab-target="p-2" data-ipab-label="Second Paragraph" data-ipab-kind="paragraph"></p>
+    `;
+    document.body.appendChild(root);
+
+    const sec1 = root.querySelector('[data-ipab-target="sec-1"]')!;
+    const p2 = root.querySelector('[data-ipab-target="p-2"]')!;
+    const scrollSec1 = vi.fn();
+    const scrollP2 = vi.fn();
+    sec1.scrollIntoView = scrollSec1;
+    p2.scrollIntoView = scrollP2;
+
+    const listeners = new Set<(state: unknown) => void>();
+    const scheduleModelContext = vi.fn(() => Promise.resolve());
+    let currentState: {
+      readonly meta: {
+        readonly revision: number;
+        readonly bundle: { readonly cid: string };
+        readonly citations: {
+          readonly seq: number;
+          readonly items: readonly {
+            readonly locator: string;
+            readonly ref?: number;
+            readonly label?: string;
+            readonly kind?: string;
+            readonly excerpt?: string;
+          }[];
+          readonly expanded?: boolean;
+          readonly focusLocator?: string | null;
+        } | null;
+      };
+    } = {
+      meta: {
+        revision: 1,
+        bundle: { cid: "bafy-cit" },
+        citations: {
+          seq: 1,
+          items: [
+            { locator: "sec-1" },
+            { locator: "p-2", ref: 5, label: "Custom P2" },
+            { locator: "p-2", label: "Duplicate Ignored" },
+            { locator: "missing-node", ref: 5 },
+          ],
+          expanded: true,
+        },
+      },
+    };
+
+    const runtime: ViewerSelectionRuntime = {
+      get current() {
+        return currentState;
+      },
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      scheduleModelContext,
+    };
+
+    function emit(
+      citations: typeof currentState.meta.citations,
+      revision = 1,
+    ): void {
+      currentState = {
+        meta: { revision, bundle: { cid: "bafy-cit" }, citations },
+      };
+      for (const listener of [...listeners]) {
+        listener(currentState);
+      }
+    }
+
+    const onPickingChange = vi.fn();
+    const controller = mountViewerSelection(runtime, {
+      strategy: { type: "dom", root, onPickingChange },
+    });
+
+    // Applied on mount: enriched sec-1 from DOM, kept explicit ref 5 on p-2, auto-assigned unique ref on duplicate ref
+    const snap1 = controller.getSnapshot();
+    expect(snap1.expanded).toBe(true);
+    expect(snap1.items).toEqual([
+      {
+        ref: 1,
+        locator: "sec-1",
+        label: "Section One",
+        kind: "section",
+        excerpt: "First section text",
+      },
+      {
+        ref: 5,
+        locator: "p-2",
+        label: "Custom P2",
+        kind: "paragraph",
+      },
+      {
+        ref: 2,
+        locator: "missing-node",
+        label: "missing-node",
+      },
+    ]);
+    // Default focusLocator (undefined) scrolled to first item
+    expect(scrollSec1).toHaveBeenCalledTimes(1);
+    expect(scrollP2).not.toHaveBeenCalled();
+
+    // Next manual target gets ref = max(refs) + 1 = 6
+    controller.addTarget({ locator: "manual", label: "Manual" });
+    expect(
+      controller.getSnapshot().items.find((i) => i.locator === "manual")?.ref,
+    ).toBe(6);
+
+    // Stale seq <= 1 is ignored (does not clear or collapse; syncDom keeps live DOM targets)
+    emit({ seq: 1, items: [], expanded: false });
+    expect(controller.getSnapshot().expanded).toBe(true);
+    expect(controller.getSnapshot().items.map((i) => i.locator)).toEqual([
+      "sec-1",
+      "p-2",
+    ]);
+
+    // Live update with explicit focusLocator scrolls to p-2
+    emit({
+      seq: 2,
+      items: [{ locator: "sec-1" }, { locator: "p-2" }],
+      focusLocator: "p-2",
+    });
+    expect(scrollP2).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot().items.map((i) => i.ref)).toEqual([1, 2]);
+
+    // Live update with focusLocator: null does not scroll
+    emit({
+      seq: 3,
+      items: [{ locator: "sec-1" }],
+      focusLocator: null,
+    });
+    expect(scrollSec1).toHaveBeenCalledTimes(1);
+    expect(scrollP2).toHaveBeenCalledTimes(1);
+
+    // Turn picking on, then collapse via directive -> collapses and disables picking
+    controller.setPicking(true);
+    expect(controller.getSnapshot().picking).toBe(true);
+    emit({
+      seq: 4,
+      items: [],
+      expanded: false,
+      focusLocator: null,
+    });
+    const snap4 = controller.getSnapshot();
+    expect(snap4.items).toEqual([]);
+    expect(snap4.expanded).toBe(false);
+    expect(snap4.picking).toBe(false);
+    expect(onPickingChange).toHaveBeenLastCalledWith(false);
+    expect(scheduleModelContext).toHaveBeenLastCalledWith(null, {
+      debounceMs: 0,
+    });
+
+    controller.dispose();
+  });
+});
+
+function mockRect(
+  el: Element,
+  rect: { left: number; top: number; width: number; height: number },
+): void {
+  const domRect = {
+    x: rect.left,
+    y: rect.top,
+    left: rect.left,
+    top: rect.top,
+    width: rect.width,
+    height: rect.height,
+    right: rect.left + rect.width,
+    bottom: rect.top + rect.height,
+    toJSON: () => rect,
+  } as DOMRect;
+  vi.spyOn(el, "getBoundingClientRect").mockReturnValue(domRect);
+}
+
+describe(
+  "Overlay layering, clipping, and region anchoring",
+  { tags: ["unit"] },
+  () => {
+    it("applies custom zIndex to .overlay and .dock without isolating :host", () => {
+      const mock = createMockRuntime(1);
+      const root = document.createElement("div");
+      document.body.appendChild(root);
+
+      const controller = mountViewerSelection(mock.runtime, {
+        strategy: { type: "dom", root },
+        zIndex: { overlay: 10, dock: 100 },
+      });
+
+      const shadow = getShadow();
+      const css = shadow.querySelector("style")?.textContent ?? "";
+      expect(css).toMatch(/\.overlay\s*\{[^}]*z-index:\s*10;/);
+      expect(css).toMatch(/\.dock\s*\{[^}]*z-index:\s*100;/);
+      const hostBlock = css.match(/:host\s*\{[^}]*\}/)?.[0] ?? "";
+      expect(hostBlock).not.toMatch(
+        /\b(z-index|transform|opacity|isolation)\b/,
+      );
+
+      controller.dispose();
+    });
+
+    it("clips elements inside an overflow: auto scroll container to the container bounds", () => {
+      const mock = createMockRuntime(1);
+      const root = document.createElement("div");
+      const scroller = document.createElement("div");
+      scroller.style.overflow = "auto";
+      root.appendChild(scroller);
+
+      const visibleChild = document.createElement("div");
+      visibleChild.setAttribute("data-ipab-target", "in-scroll");
+      visibleChild.setAttribute("data-ipab-label", "In Scroll");
+      scroller.appendChild(visibleChild);
+
+      const offscreenChild = document.createElement("div");
+      offscreenChild.setAttribute("data-ipab-target", "out-scroll");
+      offscreenChild.setAttribute("data-ipab-label", "Out Scroll");
+      scroller.appendChild(offscreenChild);
+
+      document.body.appendChild(root);
+
+      mockRect(scroller, { left: 100, top: 80, width: 400, height: 200 });
+      mockRect(visibleChild, { left: 80, top: 60, width: 300, height: 100 });
+      mockRect(offscreenChild, { left: 120, top: 300, width: 200, height: 50 });
+
+      const controller = mountViewerSelection(mock.runtime, {
+        strategy: { type: "dom", root },
+      });
+      controller.addTarget({ locator: "in-scroll", label: "In Scroll" });
+      controller.addTarget({ locator: "out-scroll", label: "Out Scroll" });
+      controller.setExpanded(true);
+
+      const shadow = getShadow();
+      const boxes = shadow.querySelectorAll<HTMLDivElement>(".box-selected");
+      const badges = shadow.querySelectorAll<HTMLDivElement>(".box-ref-badge");
+      // Only visibleChild renders; offscreenChild is completely outside scroller
+      expect(boxes).toHaveLength(1);
+      expect(badges).toHaveLength(1);
+
+      const box = boxes[0]!;
+      expect(Number.parseFloat(box.style.left)).toBe(100);
+      expect(Number.parseFloat(box.style.top)).toBe(80);
+      expect(Number.parseFloat(box.style.width)).toBe(280);
+      expect(Number.parseFloat(box.style.height)).toBe(80);
+      expect(Number.parseFloat(badges[0]!.style.left)).toBeGreaterThanOrEqual(
+        102,
+      );
+      expect(Number.parseFloat(badges[0]!.style.top)).toBeGreaterThanOrEqual(
+        82,
+      );
+
+      controller.dispose();
+    });
+
+    it("renders ratio and px region overlays, applies regions from directives, and preserves region across syncDom()", () => {
+      const root = document.createElement("div");
+      const ratioEl = document.createElement("div");
+      ratioEl.setAttribute("data-ipab-target", "img-1");
+      ratioEl.setAttribute("data-ipab-label", "Hero Image");
+      root.appendChild(ratioEl);
+
+      const pxEl = document.createElement("div");
+      pxEl.setAttribute("data-ipab-target", "canvas-1");
+      pxEl.setAttribute("data-ipab-label", "Canvas");
+      root.appendChild(pxEl);
+      document.body.appendChild(root);
+
+      mockRect(ratioEl, { left: 100, top: 50, width: 400, height: 200 });
+      mockRect(pxEl, { left: 50, top: 300, width: 300, height: 200 });
+
+      const listeners = new Set<(state: unknown) => void>();
+      const currentState = {
+        meta: {
+          revision: 1,
+          bundle: { cid: "bafy-region" },
+          citations: {
+            seq: 1,
+            expanded: true,
+            focusLocator: null as string | null,
+            items: [
+              {
+                locator: "img-1",
+                ref: 1,
+                region: { x: 0.25, y: 0.5, width: 0.5, height: 0.25 },
+              },
+              {
+                locator: "canvas-1",
+                ref: 2,
+                region: {
+                  x: 20,
+                  y: 30,
+                  width: 100,
+                  height: 60,
+                  unit: "px" as const,
+                },
+              },
+            ],
+          },
+        },
+      };
+      const scheduleModelContext = vi.fn(() => Promise.resolve());
+      const runtime: ViewerSelectionRuntime = {
+        get current() {
+          return currentState;
+        },
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        },
+        scheduleModelContext,
+      };
+
+      const controller = mountViewerSelection(runtime, {
+        strategy: { type: "dom", root },
+      });
+
+      const shadow = getShadow();
+      const boxes = shadow.querySelectorAll<HTMLDivElement>(".box-selected");
+      expect(boxes).toHaveLength(2);
+
+      // Ratio box: left=100+0.25*400=200, top=50+0.5*200=150, width=200, height=50
+      expect(Number.parseFloat(boxes[0]!.style.left)).toBe(200);
+      expect(Number.parseFloat(boxes[0]!.style.top)).toBe(150);
+      expect(Number.parseFloat(boxes[0]!.style.width)).toBe(200);
+      expect(Number.parseFloat(boxes[0]!.style.height)).toBe(50);
+
+      // Px box: left=50+20=70, top=300+30=330, width=100, height=60
+      expect(Number.parseFloat(boxes[1]!.style.left)).toBe(70);
+      expect(Number.parseFloat(boxes[1]!.style.top)).toBe(330);
+      expect(Number.parseFloat(boxes[1]!.style.width)).toBe(100);
+      expect(Number.parseFloat(boxes[1]!.style.height)).toBe(60);
+
+      // syncDom() with unchanged DOM metadata does not drop regions or trigger context update
+      scheduleModelContext.mockClear();
+      controller.syncDom();
+      expect(scheduleModelContext).not.toHaveBeenCalled();
+      expect(controller.getSnapshot().items[0]?.region).toEqual({
+        x: 0.25,
+        y: 0.5,
+        width: 0.5,
+        height: 0.25,
+      });
+
+      // syncDom() when DOM label updates preserves item.region
+      ratioEl.setAttribute("data-ipab-label", "Hero Image v2");
+      controller.syncDom();
+      expect(controller.getSnapshot().items[0]).toMatchObject({
+        locator: "img-1",
+        label: "Hero Image v2",
+        region: { x: 0.25, y: 0.5, width: 0.5, height: 0.25 },
+      });
+
+      // addTarget detects region changes via isTargetSame
+      controller.addTarget({
+        locator: "img-1",
+        label: "Hero Image v2",
+        region: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      });
+      expect(controller.getSnapshot().items[0]?.region).toEqual({
+        x: 0.1,
+        y: 0.1,
+        width: 0.2,
+        height: 0.2,
+      });
+
+      // Adding the same target with identical region is a no-op
+      scheduleModelContext.mockClear();
+      controller.addTarget({
+        locator: "img-1",
+        label: "Hero Image v2",
+        region: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      });
+      expect(scheduleModelContext).not.toHaveBeenCalled();
+
+      // Removing region on existing locator is detected as a change
+      controller.addTarget({
+        locator: "img-1",
+        label: "Hero Image v2",
+      });
+      expect(controller.getSnapshot().items[0]?.region).toBeUndefined();
+
+      controller.dispose();
+    });
+  },
+);

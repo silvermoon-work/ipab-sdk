@@ -1572,4 +1572,135 @@ describe("createViewerSession", { tags: ["unit"] }, () => {
     });
     await targetUnchanged.close();
   });
+
+  it("reserves set_citations and supports Agent-driven citations directives without bumping revision or dirty", async () => {
+    expect(() =>
+      defineViewer({
+        name: "reserved-citations-query",
+        version: "1.0.0",
+        model: DocModel,
+        codecs: [makeWritableCodec()],
+        queries: {
+          set_citations: {
+            description: "collides",
+            input: z.object({}).strict(),
+            execute: () => ({ content: [] }),
+          },
+        },
+      }),
+    ).toThrow(/reserved by viewer-sdk/);
+
+    expect(() =>
+      defineViewer({
+        name: "reserved-citations-op",
+        version: "1.0.0",
+        model: DocModel,
+        codecs: [makeWritableCodec()],
+        operators: {
+          set_citations: {
+            description: "collides",
+            input: z.object({}).strict(),
+            apply: (prev) => ({ model: prev }),
+          },
+        },
+      }),
+    ).toThrow(/reserved by viewer-sdk/);
+
+    const bundleA = await makeBundleReader({
+      cid: CID_A,
+      type: jsonType,
+      files: { "doc.json": toBytes({ title: "Alpha", count: 1 }) },
+    });
+    const bundleB = await makeBundleReader({
+      cid: CID_B,
+      type: jsonType,
+      files: { "doc.json": toBytes({ title: "Beta", count: 2 }) },
+    });
+    const reports: ViewerSessionReport[] = [];
+    const viewer = defineViewer({
+      name: "citations-session-viewer",
+      version: "1.0.0",
+      model: DocModel,
+      codecs: [makeWritableCodec()],
+    });
+    const session = await createViewerSession({
+      viewer,
+      bundleCid: CID_A,
+      readOnly: true,
+      storage: {
+        open: (cid) => Promise.resolve(cid === CID_A ? bundleA : bundleB),
+        save: () => Promise.resolve(CID_A),
+        submit: () => Promise.resolve(),
+        reportOpenSession: (report) => {
+          reports.push(report);
+          return Promise.resolve();
+        },
+      },
+    });
+
+    expect(session.readOnly).toBe(true);
+    expect(session.state().meta.citations).toBeNull();
+
+    const observed: ViewerSessionState<Doc>[] = [];
+    session.subscribe((next) => observed.push(next));
+
+    const first = session.setCitations({
+      items: [
+        {
+          locator: "h1",
+          ref: 2,
+          label: "Intro",
+          kind: "heading",
+          excerpt: "Alpha excerpt",
+        },
+      ],
+      expanded: true,
+      focusLocator: "h1",
+    });
+
+    expect(first.meta.revision).toBe(0);
+    expect(first.meta.dirty).toBe(false);
+    expect(first.model).toEqual({ title: "Alpha", count: 1 });
+    expect(first.meta.citations).toEqual({
+      seq: 1,
+      items: [
+        {
+          locator: "h1",
+          ref: 2,
+          label: "Intro",
+          kind: "heading",
+          excerpt: "Alpha excerpt",
+        },
+      ],
+      expanded: true,
+      focusLocator: "h1",
+    });
+    expect(observed).toHaveLength(1);
+
+    const second = session.setCitations({
+      items: [],
+      expanded: false,
+      focusLocator: null,
+    });
+    expect(second.meta.revision).toBe(0);
+    expect(second.meta.dirty).toBe(false);
+    expect(second.meta.citations).toEqual({
+      seq: 2,
+      items: [],
+      expanded: false,
+      focusLocator: null,
+    });
+
+    // Switching bundles clears stale citations directive
+    const loaded = await session.loadBundle(CID_B);
+    expect(loaded.meta.revision).toBe(1);
+    expect(loaded.meta.citations).toBeNull();
+
+    // Closing prohibits further setCitations
+    await session.close();
+    expect(() => session.setCitations({ items: [] })).toThrow(
+      /Viewer session is closed/,
+    );
+    expect(reports.length).toBeGreaterThanOrEqual(3);
+  });
 });

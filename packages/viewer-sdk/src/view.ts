@@ -16,8 +16,11 @@ import {
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type {
   ViewerBundleInfo,
+  ViewerCitationDirectiveItem,
+  ViewerCitationsDirective,
   ViewerPendingDraft,
   ViewerSaveResult,
+  ViewerSelectionRegion,
   ViewerSessionMeta,
   ViewerSessionOutcome,
   ViewerSessionState,
@@ -56,8 +59,11 @@ export {
 
 export type {
   ViewerBundleInfo,
+  ViewerCitationDirectiveItem,
+  ViewerCitationsDirective,
   ViewerPendingDraft,
   ViewerSaveResult,
+  ViewerSelectionRegion,
   ViewerSessionMeta,
   ViewerSessionOutcome,
   ViewerSessionState,
@@ -68,7 +74,7 @@ export type {
 export {
   DEFAULT_VIEWER_SELECTION_LABELS,
   extractDomSelectionTarget,
-  formatSelectionFeedbackMessage,
+  formatCitationTag,
   formatSelectionModelContext,
   VIEWER_EXCERPT_ATTR,
   VIEWER_KIND_ATTR,
@@ -90,6 +96,7 @@ export {
   type ViewerSelectionPosition,
   type ViewerSelectionRuntime,
   type ViewerSelectionStrategy,
+  type ViewerSelectionZIndex,
 } from "./selection.js";
 
 export const VIEWER_SESSION_UPDATED_NOTIFICATION =
@@ -181,6 +188,7 @@ export interface SubscribeViewerSessionUpdatesOptions<
   readonly initialDirty?: boolean | null;
   readonly initialPendingDraftCid?: string | null;
   readonly initialBundleCid?: string | null;
+  readonly initialCitationsSeq?: number | null;
   readonly initialEventSeq?: number;
   readonly debounceMs?: number;
   readonly fallbackPollIntervalMs?: number;
@@ -203,6 +211,7 @@ export interface ViewerSessionUpdateSubscription {
     readonly dirty?: boolean | null;
     readonly pendingDraftCid?: string | null;
     readonly bundleCid?: string | null;
+    readonly citationsSeq?: number | null;
   }): void;
   refresh(): Promise<void>;
   unsubscribe(): void;
@@ -354,6 +363,7 @@ function extractStateMeta(state: unknown): {
   readonly dirty?: boolean;
   readonly pendingDraftCid?: string | null;
   readonly bundleCid?: string | null;
+  readonly citationsSeq?: number | null;
 } {
   if (!isRecord(state)) return {};
   const root = isRecord(state["structuredContent"])
@@ -387,6 +397,15 @@ function extractStateMeta(state: unknown): {
     isRecord(bundle) && typeof bundle["cid"] === "string"
       ? bundle["cid"]
       : undefined;
+  const citations = container["citations"];
+  const citationsSeq =
+    citations === null
+      ? null
+      : isRecord(citations) &&
+          typeof citations["seq"] === "number" &&
+          Number.isFinite(citations["seq"])
+        ? citations["seq"]
+        : undefined;
   return {
     ...(revision !== undefined ? { revision } : {}),
     ...(targetBaseCid !== undefined ? { targetBaseCid } : {}),
@@ -394,6 +413,7 @@ function extractStateMeta(state: unknown): {
     ...(dirty !== undefined ? { dirty } : {}),
     ...(pendingDraftCid !== undefined ? { pendingDraftCid } : {}),
     ...(bundleCid !== undefined ? { bundleCid } : {}),
+    ...(citationsSeq !== undefined ? { citationsSeq } : {}),
   };
 }
 
@@ -460,6 +480,7 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
   let knownPendingDraftCid: string | null =
     options.initialPendingDraftCid ?? null;
   let knownBundleCid: string | null = options.initialBundleCid ?? null;
+  let knownCitationsSeq: number | null = options.initialCitationsSeq ?? null;
   let knownEventSeq: number = options.initialEventSeq ?? -1;
   let unsubscribed = false;
   let ended = false;
@@ -528,6 +549,8 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
           ? (event.pendingDraft?.draftCid ?? null)
           : knownPendingDraftCid;
     const nextBundleCid = meta.bundleCid ?? knownBundleCid;
+    const nextCitationsSeq =
+      meta.citationsSeq !== undefined ? meta.citationsSeq : knownCitationsSeq;
 
     const changed =
       nextRevision !== knownRevision ||
@@ -535,7 +558,8 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
       nextConfirmedCid !== knownConfirmedCid ||
       nextDirty !== knownDirty ||
       nextPendingDraftCid !== knownPendingDraftCid ||
-      nextBundleCid !== knownBundleCid;
+      nextBundleCid !== knownBundleCid ||
+      nextCitationsSeq !== knownCitationsSeq;
 
     if (event !== null && event.eventSeq > knownEventSeq) {
       knownEventSeq = event.eventSeq;
@@ -546,6 +570,7 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
     knownDirty = nextDirty;
     knownPendingDraftCid = nextPendingDraftCid;
     knownBundleCid = nextBundleCid;
+    knownCitationsSeq = nextCitationsSeq;
 
     if (fromFallbackPoll && !changed) {
       return;
@@ -639,31 +664,6 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
       return;
     }
 
-    const targetChanged = params.targetBaseCid !== knownTargetBaseCid;
-    const confirmedChanged =
-      params.confirmedCid !== undefined &&
-      params.confirmedCid !== knownConfirmedCid;
-    const dirtyChanged =
-      params.dirty !== undefined && params.dirty !== knownDirty;
-    const pendingDraftChanged =
-      params.pendingDraft !== undefined &&
-      (params.pendingDraft?.draftCid ?? null) !== knownPendingDraftCid;
-    const revisionChanged =
-      params.revision !== null
-        ? params.revision !== knownRevision
-        : params.eventSeq > knownEventSeq;
-
-    if (
-      !revisionChanged &&
-      !targetChanged &&
-      !confirmedChanged &&
-      !dirtyChanged &&
-      !pendingDraftChanged
-    ) {
-      knownEventSeq = params.eventSeq;
-      return;
-    }
-
     scheduleDebouncedFetch(params);
   }
 
@@ -689,6 +689,9 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
       }
       if (known.bundleCid !== undefined) {
         knownBundleCid = known.bundleCid;
+      }
+      if (known.citationsSeq !== undefined) {
+        knownCitationsSeq = known.citationsSeq;
       }
     },
     refresh() {
@@ -823,6 +826,7 @@ export async function bootViewer<Model, Container = ViewerViewContainer>(
       dirty: next.meta.dirty,
       pendingDraftCid: next.meta.pendingDraft?.draftCid ?? null,
       bundleCid: next.meta.bundle.cid,
+      citationsSeq: next.meta.citations?.seq ?? null,
     });
     notifyListeners();
   }
@@ -848,6 +852,7 @@ export async function bootViewer<Model, Container = ViewerViewContainer>(
       initialDirty: initialState.meta.dirty,
       initialPendingDraftCid: initialState.meta.pendingDraft?.draftCid ?? null,
       initialBundleCid: initialState.meta.bundle.cid,
+      initialCitationsSeq: initialState.meta.citations?.seq ?? null,
       ...(options.window ? { window: options.window } : {}),
       ...(options.debounceMs !== undefined
         ? { debounceMs: options.debounceMs }

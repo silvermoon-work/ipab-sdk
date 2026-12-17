@@ -59,6 +59,35 @@ const loadBundleInputSchema = z
     bundleCid: z.string().min(1),
   })
   .strict();
+const setCitationsInputSchema = z
+  .object({
+    citations: z
+      .array(
+        z
+          .object({
+            locator: z.string().min(1),
+            ref: z.number().int().positive().optional(),
+            label: z.string().min(1).optional(),
+            kind: z.string().min(1).optional(),
+            excerpt: z.string().min(1).optional(),
+            region: z
+              .object({
+                x: z.number().finite(),
+                y: z.number().finite(),
+                width: z.number().finite().positive(),
+                height: z.number().finite().positive(),
+                unit: z.enum(["ratio", "px"]).optional(),
+              })
+              .strict()
+              .optional(),
+          })
+          .strict(),
+      )
+      .max(100),
+    expanded: z.boolean().optional(),
+    focusLocator: z.string().min(1).nullable().optional(),
+  })
+  .strict();
 
 function toToolInputSchema(parser: SchemaParser<unknown>): z.ZodType {
   const schema = parser instanceof z.ZodType ? parser : z.looseObject({});
@@ -94,6 +123,7 @@ export function createAppAssetReader(
  * - Registers `operators` (`visibility: ["model"]` ONLY) when `!session.readOnly`
  * - Registers `save` (`visibility: ["model"]` ONLY) when `!session.readOnly`
  * - Registers `load_bundle` (`visibility: ["model"]` ONLY) for in-place live sync
+ * - Registers `set_citations` (`visibility: ["model"]` ONLY) for Agent-driven citations and panel control
  * - Registers `session_state`, `close`, and `session_suspend` (`visibility: ["app"]`)
  * - Registers `restore_draft` / `discard_draft` (`visibility: ["model"]` ONLY) when `session.pendingDraft !== null`
  */
@@ -215,6 +245,64 @@ export function createViewerMcpServer<Model>(
             },
           ],
           structuredContent: payload,
+        };
+      } catch (error) {
+        return formatErrorResult(error);
+      }
+    },
+  });
+
+  tools.push({
+    name: "set_citations",
+    description:
+      "Set or clear highlighted citations ([1], [2], ...) in the open Viewer UI, optionally expanding or collapsing the Citations panel and scrolling to a target. Use this to restore historical citations or point out passages to the human.",
+    inputSchema: setCitationsInputSchema,
+    visibility: ["model"],
+    handler: (input) => {
+      try {
+        const parsed = setCitationsInputSchema.parse(input);
+        const items = parsed.citations.map((item) => ({
+          locator: item.locator,
+          ...(item.ref !== undefined ? { ref: item.ref } : {}),
+          ...(item.label !== undefined ? { label: item.label } : {}),
+          ...(item.kind !== undefined ? { kind: item.kind } : {}),
+          ...(item.excerpt !== undefined ? { excerpt: item.excerpt } : {}),
+          ...(item.region !== undefined
+            ? {
+                region: {
+                  x: item.region.x,
+                  y: item.region.y,
+                  width: item.region.width,
+                  height: item.region.height,
+                  ...(item.region.unit !== undefined
+                    ? { unit: item.region.unit }
+                    : {}),
+                },
+              }
+            : {}),
+        }));
+        const next = session.setCitations({
+          items,
+          ...(parsed.expanded !== undefined
+            ? { expanded: parsed.expanded }
+            : {}),
+          ...(parsed.focusLocator !== undefined
+            ? { focusLocator: parsed.focusLocator }
+            : {}),
+        });
+        const count = parsed.citations.length;
+        const text =
+          count === 0
+            ? "Cleared viewer citations"
+            : `Updated viewer citations (${String(count)} item${count === 1 ? "" : "s"})`;
+        return {
+          isError: false,
+          content: [{ type: "text", text }],
+          structuredContent: {
+            citations: next.meta.citations,
+            revision: next.meta.revision,
+            bundleCid: next.meta.bundle.cid,
+          },
         };
       } catch (error) {
         return formatErrorResult(error);

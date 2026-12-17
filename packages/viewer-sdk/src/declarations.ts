@@ -185,6 +185,7 @@ const RESERVED_TOOL_NAMES = new Set([
   "session_state",
   "save",
   "load_bundle",
+  "set_citations",
   "close",
   "session_suspend",
   "restore_draft",

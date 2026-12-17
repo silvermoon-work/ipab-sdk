@@ -1,4 +1,7 @@
 import type { McpAppModelContextParams } from "@ipab/mcp-apps-sdk/view";
+import type { ViewerSelectionRegion } from "./shared-types.js";
+
+export type { ViewerSelectionRegion };
 
 export const VIEWER_TARGET_ATTR = "data-ipab-target" as const;
 export const VIEWER_LABEL_ATTR = "data-ipab-label" as const;
@@ -13,15 +16,21 @@ export interface ViewerSelectionTarget {
   readonly label: string;
   readonly kind?: string;
   readonly excerpt?: string;
+  readonly region?: ViewerSelectionRegion;
 }
 
 export interface ViewerSelectionItem extends ViewerSelectionTarget {
-  readonly comment: string;
+  /** Stable 1-based citation number formatted as `[1]`, `[2]`, ... */
+  readonly ref: number;
+}
+
+export function formatCitationTag(ref: number): string {
+  return `[${String(ref)}]`;
 }
 
 export interface ViewerSelectionPayload {
   readonly revision: number | null;
-  readonly note: string;
+  readonly bundleCid: string | null;
   readonly items: readonly ViewerSelectionItem[];
 }
 
@@ -36,34 +45,30 @@ export interface ViewerSelectionLabels {
   readonly startPicking: string;
   readonly stopPicking: string;
   readonly selectParent: string;
+  readonly copyReference: string;
+  readonly copiedReference: string;
   readonly focusTarget: string;
   readonly removeTarget: string;
   readonly clearAll: string;
-  readonly send: string;
-  readonly sending: string;
-  readonly commentPlaceholder: string;
-  readonly notePlaceholder: string;
   readonly emptyHint: string;
-  readonly sendError: string;
+  readonly usageHint: string;
   readonly pickedCount: (count: number) => string;
 }
 
 export const DEFAULT_VIEWER_SELECTION_LABELS: ViewerSelectionLabels = {
-  togglePanel: "Selections",
+  togglePanel: "Citations",
   closePanel: "Close",
-  startPicking: "Pick targets",
-  stopPicking: "Stop picking",
-  selectParent: "Select parent",
-  focusTarget: "Locate target",
+  startPicking: "Pick",
+  stopPicking: "Done",
+  selectParent: "Parent",
+  copyReference: "Copy",
+  copiedReference: "Copied",
+  focusTarget: "Locate",
   removeTarget: "Remove",
-  clearAll: "Clear all",
-  send: "Send feedback",
-  sending: "Sending...",
-  commentPlaceholder: "Add a comment...",
-  notePlaceholder: "Overall note (optional)...",
-  emptyHint: "Pick elements to reference in feedback.",
-  sendError: "Failed to send feedback.",
-  pickedCount: (count) => `${String(count)} selected`,
+  clearAll: "Clear",
+  emptyHint: "Pick elements to cite as [1], [2] in chat.",
+  usageHint: "Reference [1], [2] in chat · Click an item to copy",
+  pickedCount: (count) => (count > 0 ? `${String(count)} cited` : "Citations"),
 };
 
 function compactWhitespace(value: string): string {
@@ -108,93 +113,58 @@ export function extractDomSelectionTarget(
   };
 }
 
-function formatSelectionLines(
-  items: readonly ViewerSelectionItem[],
-): readonly string[] {
-  return items.map((item, index) => {
-    const headerParts = [`${String(index + 1)}. ${item.label}`];
-    if (item.kind) {
-      headerParts.push(`[${item.kind}]`);
-    }
-    headerParts.push(`(${item.locator})`);
-    const lines = [headerParts.join(" ")];
-    if (item.excerpt) {
-      lines.push(`   Excerpt: ${item.excerpt}`);
-    }
-    const comment = item.comment.trim();
-    if (comment.length > 0) {
-      lines.push(`   Comment: ${comment}`);
-    }
-    return lines.join("\n");
-  });
-}
-
 export function formatSelectionModelContext(
   snapshot: ViewerSelectionPayload,
 ): McpAppModelContextParams | null {
-  const trimmedNote = snapshot.note.trim();
-  if (snapshot.items.length === 0 && trimmedNote.length === 0) {
+  if (snapshot.items.length === 0) {
     return null;
   }
 
-  const lines: string[] = [];
+  const parts: string[] = [];
+  if (snapshot.revision !== null) {
+    parts.push(`revision ${String(snapshot.revision)}`);
+  }
+  if (snapshot.bundleCid) {
+    parts.push(`bundle ${snapshot.bundleCid}`);
+  }
   const header =
-    snapshot.revision !== null
-      ? `Viewer selection context (revision ${String(snapshot.revision)})`
-      : "Viewer selection context";
-  lines.push(header);
+    parts.length > 0
+      ? `Viewer citations (${parts.join(", ")}):`
+      : "Viewer citations:";
+  const lines: string[] = [header];
 
-  if (snapshot.items.length > 0) {
-    lines.push(...formatSelectionLines(snapshot.items));
+  for (const item of snapshot.items) {
+    const tag = formatCitationTag(item.ref);
+    const kindPart = item.kind ? ` [${item.kind}]` : "";
+    const regionPart = item.region
+      ? item.region.unit === "px"
+        ? ` @ (${String(Math.round(item.region.x))}, ${String(Math.round(item.region.y))}, ${String(Math.round(item.region.width))}x${String(Math.round(item.region.height))}px)`
+        : ` @ (${item.region.x.toFixed(2)}, ${item.region.y.toFixed(2)}, ${item.region.width.toFixed(2)}x${item.region.height.toFixed(2)})`
+      : "";
+    lines.push(
+      `${tag} ${item.label}${kindPart} (${item.locator})${regionPart}`,
+    );
+    if (item.excerpt) {
+      lines.push(`   Excerpt: ${item.excerpt}`);
+    }
   }
-  if (trimmedNote.length > 0) {
-    lines.push(`Note: ${trimmedNote}`);
-  }
 
-  const selections = snapshot.items.map((item) => {
-    const comment = item.comment.trim();
-    return {
-      locator: item.locator,
-      label: item.label,
-      ...(item.kind ? { kind: item.kind } : {}),
-      ...(item.excerpt ? { excerpt: item.excerpt } : {}),
-      ...(comment.length > 0 ? { comment } : {}),
-    };
-  });
-
-  const structuredContent: Record<string, unknown> = {
-    revision: snapshot.revision,
-    ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
-    selections,
-  };
+  const citations = snapshot.items.map((item) => ({
+    ref: item.ref,
+    tag: formatCitationTag(item.ref),
+    locator: item.locator,
+    label: item.label,
+    ...(item.kind ? { kind: item.kind } : {}),
+    ...(item.excerpt ? { excerpt: item.excerpt } : {}),
+    ...(item.region ? { region: { ...item.region } } : {}),
+  }));
 
   return {
     content: [{ type: "text", text: lines.join("\n") }],
-    structuredContent,
+    structuredContent: {
+      revision: snapshot.revision,
+      bundleCid: snapshot.bundleCid,
+      citations,
+    },
   };
-}
-
-export function formatSelectionFeedbackMessage(
-  snapshot: ViewerSelectionPayload,
-): string {
-  const trimmedNote = snapshot.note.trim();
-  if (snapshot.items.length === 0 && trimmedNote.length === 0) {
-    return "";
-  }
-
-  const lines: string[] = [];
-  if (snapshot.revision !== null) {
-    lines.push(`Feedback (revision ${String(snapshot.revision)}):`);
-  } else {
-    lines.push("Feedback:");
-  }
-
-  if (snapshot.items.length > 0) {
-    lines.push(...formatSelectionLines(snapshot.items));
-  }
-  if (trimmedNote.length > 0) {
-    lines.push(`Note: ${trimmedNote}`);
-  }
-
-  return lines.join("\n");
 }

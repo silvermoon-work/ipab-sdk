@@ -12,9 +12,9 @@ capability separation:
 
 - **Human View (Browser, `@ipab/viewer-sdk/view`)**: Read-only rendering of
   `session_state` (`model` + `meta`), read-only `queries`, lifecycle hooks
-  (`close`), and structured pointing/selection feedback via
-  `mountViewerSelection` (dual-strategy: semantic `data-ipab-select` attributes
-  or DOM/text fallback).
+  (`close`), and citation-based element selection via `mountViewerSelection`
+  (`data-ipab-target` DOM strategy or custom strategy), syncing `[1]`, `[2]`
+  citations to the model via standard MCP Apps `ui/update-model-context`.
 - **Agent / Model (Node MCP Server, `@ipab/viewer-sdk`)**: Full access to
   read-only `queries` (`visibility: ["model", "app"]`), plus exclusive
   `visibility: ["model"]` access to write `operators`, `save`, `load_bundle`,
@@ -109,8 +109,8 @@ await runViewer({ viewer });
 
 Use `@ipab/viewer-sdk/view` in self-contained HTML views to connect to the host,
 subscribe to live `session_state` updates (including `load_bundle` refreshes),
-and mount dual-strategy selection reporting (`mountViewerSelection`) so humans
-can point at elements or text passages for the Agent.
+and mount citation-based selection (`mountViewerSelection`) so humans can pick
+elements as `[1]`, `[2]` and reference them directly in chat.
 
 ## Tool Visibility Matrix
 
@@ -120,6 +120,7 @@ can point at elements or text passages for the Agent.
 | Declared `operators` | `["model"]`        | Registered only when `!session.readOnly`                          |
 | `save`               | `["model"]`        | Registered only when `!session.readOnly`                          |
 | `load_bundle`        | `["model"]`        | In-place live sync to a new Bundle CID                            |
+| `set_citations`      | `["model"]`        | Set or clear highlighted citations and panel expansion state      |
 | `restore_draft`      | `["model"]`        | Registered only when `!session.readOnly && pendingDraft !== null` |
 | `discard_draft`      | `["model"]`        | Registered only when `pendingDraft !== null`                      |
 | `session_state`      | `["app"]`          | `readOnlyHint: true`; returns `{ model, meta }`                   |

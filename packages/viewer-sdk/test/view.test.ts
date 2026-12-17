@@ -629,6 +629,7 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
     const harness = setupHostHarness();
     let remoteRevision = 1;
     let remoteBundleCid = "bafy-b1";
+    let remoteCitationsSeq: number | null = null;
     const callTool = vi.fn(() =>
       Promise.resolve({
         content: [{ type: "text" as const, text: "ok" }],
@@ -637,6 +638,14 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
           meta: makeMeta({
             revision: remoteRevision,
             bundle: { cid: remoteBundleCid, typeCid: "bafy-t" },
+            citations:
+              remoteCitationsSeq !== null
+                ? {
+                    seq: remoteCitationsSeq,
+                    items: [{ locator: "p1", label: "Intro" }],
+                    expanded: true,
+                  }
+                : null,
           }),
         },
       }),
@@ -655,6 +664,7 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
         initialDirty: false,
         initialPendingDraftCid: null,
         initialBundleCid: "bafy-b1",
+        initialCitationsSeq: null,
         debounceMs: 50,
         fallbackPollIntervalMs: 500,
         onRemoteUpdate: (state, event) => updates.push({ state, event }),
@@ -690,7 +700,9 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
     });
     expect(callTool).not.toHaveBeenCalled();
 
-    // Unchanged notification does not trigger fetch
+    // First notification (eventSeq: 1) with unchanged revision still triggers a debounced refresh
+    // so metadata-only updates such as set_citations are delivered immediately
+    remoteCitationsSeq = 1;
     harness.sendFromHost({
       jsonrpc: "2.0",
       method: VIEWER_SESSION_UPDATED_NOTIFICATION,
@@ -706,7 +718,8 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
       },
     });
     await vi.advanceTimersByTimeAsync(60);
-    expect(callTool).not.toHaveBeenCalled();
+    expect(callTool).toHaveBeenCalledTimes(1);
+    expect(updates).toHaveLength(1);
 
     // Two rapid notifications coalesce into one fetch
     remoteRevision = 3;
@@ -739,8 +752,8 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
       },
     });
     await vi.advanceTimersByTimeAsync(60);
-    expect(callTool).toHaveBeenCalledTimes(1);
-    expect(updates).toHaveLength(1);
+    expect(callTool).toHaveBeenCalledTimes(2);
+    expect(updates).toHaveLength(2);
 
     // Stale eventSeq ignored
     harness.sendFromHost({
@@ -755,18 +768,18 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
       },
     });
     await vi.advanceTimersByTimeAsync(60);
-    expect(callTool).toHaveBeenCalledTimes(1);
+    expect(callTool).toHaveBeenCalledTimes(2);
 
     // Fallback poll when unchanged does not deliver
     await vi.advanceTimersByTimeAsync(500);
-    expect(callTool).toHaveBeenCalledTimes(2);
-    expect(updates).toHaveLength(1);
+    expect(callTool).toHaveBeenCalledTimes(3);
+    expect(updates).toHaveLength(2);
 
     // Fallback poll when bundleCid changed delivers update
     remoteBundleCid = "bafy-b2";
     await vi.advanceTimersByTimeAsync(500);
-    expect(callTool).toHaveBeenCalledTimes(3);
-    expect(updates).toHaveLength(2);
+    expect(callTool).toHaveBeenCalledTimes(4);
+    expect(updates).toHaveLength(3);
 
     // syncState + manual refresh + error handling
     sub.syncState({
@@ -1034,5 +1047,105 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
     );
     await closedSub.refresh();
     closedSub.unsubscribe();
+  });
+
+  it("refreshes live session_state on first and subsequent eventSeq when revision is unchanged and citationsSeq advances", async () => {
+    vi.useFakeTimers();
+    const harness = setupHostHarness();
+    let citationsSeq: number | null = 1;
+    const callTool = vi.fn(() =>
+      Promise.resolve({
+        content: [{ type: "text" as const, text: "ok" }],
+        structuredContent: {
+          model: { rev: 1 },
+          meta: makeMeta({
+            revision: 1,
+            citations:
+              citationsSeq !== null
+                ? {
+                    seq: citationsSeq,
+                    items: [{ locator: "p1", label: "Intro" }],
+                    expanded: true,
+                  }
+                : null,
+          }),
+        },
+      }),
+    );
+
+    const updates: unknown[] = [];
+    const sub = subscribeViewerSessionUpdates(
+      { callTool, closed: false },
+      {
+        initialRevision: 1,
+        initialTargetBaseCid: "bafy-base-1",
+        initialConfirmedCid: "bafy-confirmed-1",
+        initialDirty: false,
+        initialPendingDraftCid: null,
+        initialBundleCid: "bafy-bundle-1",
+        initialCitationsSeq: null,
+        debounceMs: 0,
+        fallbackPollIntervalMs: 500,
+        onRemoteUpdate: (state) => updates.push(state),
+      },
+    );
+
+    // First notification (knownEventSeq === -1) with unchanged revision/dirty triggers fetch for citations directive
+    harness.sendFromHost({
+      jsonrpc: "2.0",
+      method: VIEWER_SESSION_UPDATED_NOTIFICATION,
+      params: {
+        sessionId: "s",
+        eventSeq: 1,
+        status: "open",
+        revision: 1,
+        targetBaseCid: "bafy-base-1",
+        confirmedCid: "bafy-confirmed-1",
+        dirty: false,
+        pendingDraft: null,
+      },
+    });
+    await flushMicrotasks();
+    expect(callTool).toHaveBeenCalledTimes(1);
+    expect(updates).toHaveLength(1);
+
+    // Subsequent eventSeq (> knownEventSeq) with unchanged revision/dirty triggers fetch for citations directive
+    citationsSeq = 2;
+    harness.sendFromHost({
+      jsonrpc: "2.0",
+      method: VIEWER_SESSION_UPDATED_NOTIFICATION,
+      params: {
+        sessionId: "s",
+        eventSeq: 2,
+        status: "open",
+        revision: 1,
+        targetBaseCid: "bafy-base-1",
+        confirmedCid: "bafy-confirmed-1",
+        dirty: false,
+        pendingDraft: null,
+      },
+    });
+    await flushMicrotasks();
+    expect(callTool).toHaveBeenCalledTimes(2);
+    expect(updates).toHaveLength(2);
+
+    // Fallback poll delivers when citationsSeq changes even if revision is unchanged
+    citationsSeq = 3;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(callTool).toHaveBeenCalledTimes(3);
+    expect(updates).toHaveLength(3);
+
+    // Fallback poll skips when citationsSeq is unchanged
+    await vi.advanceTimersByTimeAsync(500);
+    expect(callTool).toHaveBeenCalledTimes(4);
+    expect(updates).toHaveLength(3);
+
+    // syncState updates known citationsSeq
+    sub.syncState({ citationsSeq: 4 });
+    citationsSeq = 4;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(updates).toHaveLength(3);
+
+    sub.unsubscribe();
   });
 });

@@ -212,6 +212,7 @@ describe("createViewerMcpServer", { tags: ["unit"] }, () => {
       expect(getVisibility(byName.get("set_title")!)).toEqual(["model"]);
       expect(getVisibility(byName.get("save")!)).toEqual(["model"]);
       expect(getVisibility(byName.get("load_bundle")!)).toEqual(["model"]);
+      expect(getVisibility(byName.get("set_citations")!)).toEqual(["model"]);
       expect(getVisibility(byName.get("restore_draft")!)).toEqual(["model"]);
       expect(getVisibility(byName.get("discard_draft")!)).toEqual(["model"]);
 
@@ -334,6 +335,7 @@ describe("createViewerMcpServer", { tags: ["unit"] }, () => {
       const names = new Set(tools.map((t) => t.name));
       expect(names.has("read_summary")).toBe(true);
       expect(names.has("load_bundle")).toBe(true);
+      expect(names.has("set_citations")).toBe(true);
       expect(names.has("session_state")).toBe(true);
       expect(names.has("close")).toBe(true);
       expect(names.has("session_suspend")).toBe(true);
@@ -637,6 +639,143 @@ describe("createViewerMcpServer", { tags: ["unit"] }, () => {
         arguments: {},
       });
       expect(suspendErr.isError).toBe(true);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  it("executes set_citations end-to-end in read-only sessions without bumping revision or dirty", async () => {
+    const viewer = makeViewer({ writable: false });
+    const bundleA = await makeBundle(CID_A, { title: "ReadOnly" });
+    const storage: ViewerStorage = {
+      open: () => Promise.resolve(bundleA),
+      save: () => Promise.reject(new Error("no save")),
+      submit: () => Promise.resolve(),
+    };
+    const session = await createViewerSession({
+      viewer,
+      bundleCid: CID_A,
+      storage,
+    });
+    const server = createViewerMcpServer(viewer, session);
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    try {
+      const setRes = await client.callTool({
+        name: "set_citations",
+        arguments: {
+          citations: [
+            {
+              locator: "sec-1",
+              ref: 1,
+              label: "Overview",
+              kind: "section",
+              region: { x: 0.1, y: 0.2, width: 0.5, height: 0.3 },
+            },
+            {
+              locator: "sec-2",
+              excerpt: "Key quote",
+              region: { x: 10, y: 20, width: 80, height: 40, unit: "px" },
+            },
+          ],
+          expanded: true,
+          focusLocator: "sec-2",
+        },
+      });
+      expect(setRes.isError).toBe(false);
+      expect((setRes.content as [{ text: string }])[0].text).toContain(
+        "2 items",
+      );
+      expect(setRes.structuredContent).toEqual({
+        citations: {
+          seq: 1,
+          items: [
+            {
+              locator: "sec-1",
+              ref: 1,
+              label: "Overview",
+              kind: "section",
+              region: { x: 0.1, y: 0.2, width: 0.5, height: 0.3 },
+            },
+            {
+              locator: "sec-2",
+              excerpt: "Key quote",
+              region: { x: 10, y: 20, width: 80, height: 40, unit: "px" },
+            },
+          ],
+          expanded: true,
+          focusLocator: "sec-2",
+        },
+        revision: 0,
+        bundleCid: CID_A,
+      });
+
+      const oneRes = await client.callTool({
+        name: "set_citations",
+        arguments: {
+          citations: [{ locator: "sec-1" }],
+        },
+      });
+      expect(oneRes.isError).toBe(false);
+      expect((oneRes.content as [{ text: string }])[0].text).toContain(
+        "1 item",
+      );
+
+      const clearRes = await client.callTool({
+        name: "set_citations",
+        arguments: {
+          citations: [],
+          expanded: false,
+          focusLocator: null,
+        },
+      });
+      expect(clearRes.isError).toBe(false);
+      expect((clearRes.content as [{ text: string }])[0].text).toContain(
+        "Cleared",
+      );
+
+      const stateRes = await client.callTool({
+        name: "session_state",
+        arguments: {},
+      });
+      expect(
+        (
+          stateRes.structuredContent as {
+            meta: {
+              revision: number;
+              dirty: boolean;
+              citations: { seq: number; items: unknown[] };
+            };
+          }
+        ).meta,
+      ).toMatchObject({
+        revision: 0,
+        dirty: false,
+        citations: { seq: 3, items: [], expanded: false, focusLocator: null },
+      });
+
+      // Invalid payload returns isError: true
+      const invalidRes = await client.callTool({
+        name: "set_citations",
+        arguments: { citations: [{ locator: "" }] },
+      });
+      expect(invalidRes.isError).toBe(true);
+
+      const invalidRegionRes = await client.callTool({
+        name: "set_citations",
+        arguments: {
+          citations: [
+            { locator: "sec-1", region: { x: 0, y: 0, width: 0, height: 10 } },
+          ],
+        },
+      });
+      expect(invalidRegionRes.isError).toBe(true);
     } finally {
       await Promise.all([client.close(), server.close()]);
     }

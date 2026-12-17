@@ -1150,3 +1150,9 @@ export function registerBundleSnapshotsElement(
   }
   return true;
 }
+
+declare global {
+  interface HTMLElementTagNameMap {
+    "ipab-bundle-snapshots": IpabBundleSnapshotsElement;
+  }
+}

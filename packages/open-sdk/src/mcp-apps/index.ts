@@ -1,33 +1,17 @@
 import type { IpabAppContext } from "@ipab/app-sdk";
 import {
   createAppAssetReader as createLayer1AppAssetReader,
-  createEmbeddedViewRegistry,
-  createEmbeddedViewTool,
   createMcpAppServer as createLayer1McpAppServer,
-  DEFAULT_EMBEDDED_VIEW_TOOL_NAME,
-  DEFAULT_MAX_EMBEDDED_VIEW_BYTES,
   DEFAULT_MCP_APP_ASSET_ROOT,
-  EMBEDDED_VIEW_CHILD_CSP,
-  EMBEDDED_VIEW_PROTOCOL,
   hasMcpAppsUiCapability,
-  injectEmbeddedViewCsp,
   IPAB_MCP_CHANNEL_NAME,
-  MAX_EMBEDDED_VIEW_BYTES_CAP,
   MAX_MCP_APP_ASSET_BYTES,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
   MCP_APPS_PROTOCOL_VERSION,
   normalizeAssetRoot,
   normalizeCsp,
-  normalizeEmbeddedViewEntry,
-  validateEmbeddedViewCid,
-  wrapEmbeddedViewModule,
-  type CreateEmbeddedViewToolOptions,
   type CreateMcpAppServerOptions,
-  type EmbeddedViewEntry,
-  type EmbeddedViewMode,
-  type EmbeddedViewRegistry,
-  type EmbeddedViewRegistryOptions,
   type McpAppCsp,
   type McpAppDefinition as Layer1McpAppDefinition,
   type McpAppPermissions,
@@ -36,7 +20,6 @@ import {
   type McpAppViewDefinition as Layer1McpAppViewDefinition,
   type McpAppViewRenderContext,
   type McpAppVisibility,
-  type NormalizedEmbeddedViewEntry,
   type NormalizedMcpAppCsp,
   type ReadAppAsset,
 } from "@ipab/mcp-apps-sdk";
@@ -50,38 +33,21 @@ import type {
 import type { OpenSession, ViewerSessionMeta } from "../session.js";
 
 export {
-  createEmbeddedViewRegistry,
-  createEmbeddedViewTool,
-  DEFAULT_EMBEDDED_VIEW_TOOL_NAME,
-  DEFAULT_MAX_EMBEDDED_VIEW_BYTES,
   DEFAULT_MCP_APP_ASSET_ROOT,
-  EMBEDDED_VIEW_CHILD_CSP,
-  EMBEDDED_VIEW_PROTOCOL,
   hasMcpAppsUiCapability,
-  injectEmbeddedViewCsp,
   IPAB_MCP_CHANNEL_NAME,
-  MAX_EMBEDDED_VIEW_BYTES_CAP,
   MAX_MCP_APP_ASSET_BYTES,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
   MCP_APPS_PROTOCOL_VERSION,
   normalizeAssetRoot,
   normalizeCsp,
-  normalizeEmbeddedViewEntry,
-  validateEmbeddedViewCid,
-  wrapEmbeddedViewModule,
-  type CreateEmbeddedViewToolOptions,
   type CreateMcpAppServerOptions,
-  type EmbeddedViewEntry,
-  type EmbeddedViewMode,
-  type EmbeddedViewRegistry,
-  type EmbeddedViewRegistryOptions,
   type McpAppCsp,
   type McpAppPermissions,
   type McpAppToolResult,
   type McpAppViewRenderContext,
   type McpAppVisibility,
-  type NormalizedEmbeddedViewEntry,
   type NormalizedMcpAppCsp,
   type ReadAppAsset,
 };
@@ -111,27 +77,9 @@ function formatErrorResult(error: unknown): McpAppToolResult {
   };
 }
 
-export interface OpenEmbeddedViewsOptions {
-  readonly registry: EmbeddedViewRegistry;
-  readonly context?: Pick<IpabAppContext, "get">;
-  readonly toolName?: string;
-  readonly maxBytes?: number;
-}
-
-export type OpenEmbeddedViewsConfig =
-  EmbeddedViewRegistry | OpenEmbeddedViewsOptions;
-
-export interface CreateEditorMcpServerOptions extends CreateMcpAppServerOptions {
-  readonly embeddedViews?: OpenEmbeddedViewsConfig;
-}
+export type CreateEditorMcpServerOptions = CreateMcpAppServerOptions;
 
 export type CreateViewerMcpServerOptions = CreateEditorMcpServerOptions;
-
-function normalizeEmbeddedViewsOptions(
-  config: OpenEmbeddedViewsConfig,
-): OpenEmbeddedViewsOptions {
-  return "registry" in config ? config : { registry: config };
-}
 
 export function createAppAssetReader(
   context: Pick<IpabAppContext, "appCid" | "get">,
@@ -162,8 +110,6 @@ function buildOpenMcpServer<Model>(
   options: CreateEditorMcpServerOptions,
   mode: "viewer" | "editor",
 ): McpServer {
-  const { embeddedViews, ...layer1Options } = options;
-
   const views: Layer1McpAppViewDefinition[] = (definition.views ?? []).map(
     (view) => ({
       resourceUri: view.resourceUri,
@@ -391,27 +337,6 @@ function buildOpenMcpServer<Model>(
     }
   }
 
-  if (embeddedViews !== undefined) {
-    const resolved = normalizeEmbeddedViewsOptions(embeddedViews);
-    if (!resolved.context) {
-      throw new Error(
-        "embeddedViews.context is required when registering embedded views on an MCP server.",
-      );
-    }
-    tools.push(
-      createEmbeddedViewTool({
-        context: resolved.context,
-        registry: resolved.registry,
-        ...(resolved.toolName !== undefined
-          ? { toolName: resolved.toolName }
-          : {}),
-        ...(resolved.maxBytes !== undefined
-          ? { maxBytes: resolved.maxBytes }
-          : {}),
-      }),
-    );
-  }
-
   const layer1Definition: Layer1McpAppDefinition = {
     serverInfo: { name: definition.name, version: definition.version },
     ...(definition.assetRoot !== undefined
@@ -421,7 +346,7 @@ function buildOpenMcpServer<Model>(
     tools,
   };
 
-  return createLayer1McpAppServer(layer1Definition, layer1Options);
+  return createLayer1McpAppServer(layer1Definition, options);
 }
 
 /**

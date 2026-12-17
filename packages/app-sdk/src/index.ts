@@ -1,4 +1,3 @@
-import { adaptLegacyAppContext, isLegacyAppContext } from "./legacy-adapter.js";
 import {
   IPAB_SHUTDOWN_CODE_PATTERN,
   IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS,
@@ -105,7 +104,7 @@ function isValidAppContext(value: unknown): value is IpabAppContext {
 
 export function hasAppContext(): boolean {
   const raw: unknown = globalThis.ipab;
-  return isValidAppContext(raw) || isLegacyAppContext(raw);
+  return isValidAppContext(raw);
 }
 
 export function getAppContext(options?: {
@@ -123,17 +122,13 @@ export function getAppContext(options?: {
   }
 
   const raw: unknown = globalThis.ipab;
-  let context: IpabAppContext;
-  if (isValidAppContext(raw)) {
-    context = raw;
-  } else if (isLegacyAppContext(raw)) {
-    context = adaptLegacyAppContext(raw);
-  } else {
+  if (!isValidAppContext(raw)) {
     throw new IpabAbiError(
       "ABI_UNSUPPORTED",
       "IPAB app context is not available on globalThis.ipab.",
     );
   }
+  const context: IpabAppContext = raw;
 
   if (context.abiVersion > IPAB_ABI_VERSION) {
     throw new IpabAbiError(

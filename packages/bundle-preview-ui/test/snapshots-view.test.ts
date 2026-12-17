@@ -742,4 +742,96 @@ describe("IpabBundleSnapshotsElement (TC-07)", { tags: ["unit"] }, () => {
       shadow.querySelector<HTMLImageElement>("img")?.getAttribute("alt"),
     ).toBe("Bundle preview thumbnail");
   });
+
+  it("rejects unsafe image URLs and routes to error fallback while allowing safe URLs", async () => {
+    const el = createElement();
+    const shadow = getShadow(el);
+
+    const dangerousUrls = [
+      "javascript:alert(1)",
+      "JAVASCRIPT:alert(1)",
+      "vbscript:msgbox(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "data:application/javascript,alert(1)",
+      "  javascript:alert(1)",
+      "java\tscript:alert(1)",
+      "\u0001javascript:alert(1)",
+      "//evil.example/tracker.png",
+      "\\\\evil.example\\share.png",
+      "http://[invalid",
+      "123:weird",
+    ];
+
+    for (const [index, badSrc] of dangerousUrls.entries()) {
+      el.updateProps({
+        mode: "single",
+        snapshots: [{ id: `bad-${String(index)}`, src: badSrc }],
+      });
+      expect(shadow.querySelector("img")).toBeNull();
+      expect(
+        shadow.querySelector('[data-part="error-placeholder"]'),
+      ).not.toBeNull();
+    }
+
+    // Sync resolver returning dangerous URL
+    el.updateProps({
+      mode: "single",
+      snapshots: [{ id: "bad-sync" }],
+      resolveSnapshotSrc: () => "javascript:alert(2)",
+    });
+    expect(shadow.querySelector("img")).toBeNull();
+    expect(
+      shadow.querySelector('[data-part="error-placeholder"]'),
+    ).not.toBeNull();
+
+    // Async resolver returning dangerous URL
+    el.updateProps({
+      mode: "single",
+      snapshots: [{ id: "bad-async" }],
+      resolveSnapshotSrc: async () =>
+        Promise.resolve("data:text/html,<svg onload=alert(1)>"),
+    });
+    await flushMicrotasks();
+    expect(shadow.querySelector("img")).toBeNull();
+    expect(
+      shadow.querySelector('[data-part="error-placeholder"]'),
+    ).not.toBeNull();
+
+    // Dangerous fallback thumbnail URL
+    el.updateProps({
+      mode: "gallery",
+      snapshots: [],
+      thumbnail: { src: "javascript:alert(3)" },
+    });
+    expect(shadow.querySelector("img")).toBeNull();
+    expect(
+      shadow.querySelector('[data-part="error-placeholder"]'),
+    ).not.toBeNull();
+
+    // Valid safe URLs render cleanly
+    const safeUrls = [
+      "/ui/preview/snapshot/bafytest/s1",
+      "./local/preview.png",
+      "../parent/preview.png",
+      "relative/preview.png",
+      "https://example.com/preview.png",
+      "http://127.0.0.1:8080/preview.png",
+      "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000",
+      "data:image/png;base64,iVBORw0KGgo=",
+      "data:image/svg+xml;charset=utf-8,%3Csvg%3E%3C/svg%3E",
+    ];
+
+    for (const [index, goodSrc] of safeUrls.entries()) {
+      el.updateProps({
+        mode: "single",
+        snapshots: [{ id: `good-${String(index)}`, src: goodSrc }],
+      });
+      const img = shadow.querySelector<HTMLImageElement>("img");
+      expect(img).not.toBeNull();
+      expect(img?.getAttribute("src")).toBe(goodSrc);
+      expect(
+        shadow.querySelector('[data-part="error-placeholder"]'),
+      ).toBeNull();
+    }
+  });
 });

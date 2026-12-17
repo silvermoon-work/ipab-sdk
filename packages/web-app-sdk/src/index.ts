@@ -585,9 +585,11 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
         reply(response, {}, 404);
         return;
       }
-      const parsedUrl = new URL(path, origin);
+      const queryOrHash = path.search(/[?#]/);
+      const rawPathname =
+        queryOrHash === -1 ? path : path.slice(0, queryOrHash);
       const relative = safeResourceRelativePath(
-        parsedUrl.pathname.slice("/resources/".length),
+        rawPathname.slice("/resources/".length),
       );
       const controller = new AbortController();
       assets.add(controller);

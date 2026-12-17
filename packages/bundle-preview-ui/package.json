@@ -5,6 +5,15 @@
   "description": "Framework-agnostic Web Component and React wrapper for rendering IPAB Bundle preview snapshots.",
   "type": "module",
   "license": "MIT",
+  "keywords": [
+    "ipab",
+    "sdk",
+    "bundle",
+    "preview",
+    "web-components",
+    "react",
+    "snapshots"
+  ],
   "files": [
     "dist",
     "src"

@@ -1,17 +1,17 @@
 # @ipab/mcp-apps-sdk
 
-`0.1.0-rc.2` is prepared for the `rc` channel. Node >=22.20.0 is required.
-
 Layer 1 zero-port MCP Apps SDK and pure browser view client for IPAB
-applications. Built on top of Layer 0 [`@ipab/app-sdk`](../app-sdk/README.md),
+applications. Requires Node.js >=22.20.0. Built on top of Layer 0
+[`@ipab/app-sdk`](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/app-sdk/README.md),
 it connects an official `McpServer` over the zero-port `ipab.mcp` IPC channel
 instead of opening local HTTP ports, and provides a zero-dependency browser
 client for sandboxed `ui://` views (rendered in MCP Agent Hosts via
 `Session Shell` or in the system browser via the Daemon local browser pseudo
 Agent Host). For Open document workflows (models, transactions, checkpoints,
-finish/cancel), build on Layer 2 [`@ipab/open-sdk`](../open-sdk/README.md); for
-standalone non-MCP local Web Apps, use
-[`@ipab/web-app-sdk`](../web-app-sdk/README.md).
+finish/cancel), build on Layer 2
+[`@ipab/open-sdk`](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/open-sdk/README.md);
+for standalone non-MCP local Web Apps, use
+[`@ipab/web-app-sdk`](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/web-app-sdk/README.md).
 
 ## Embedding a child Session
 

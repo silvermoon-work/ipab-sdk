@@ -37,6 +37,7 @@ describe(
       expect(manifest.private).toBe(false);
       expect(manifest.dependencies).toEqual({
         "@ipab/app-protocol": "catalog:",
+        "@ipab/kernel-client": "catalog:",
       });
       expect(manifest.engines?.node).toBe(">=22.20.0");
       expect(manifest.exports).toEqual({
@@ -47,6 +48,10 @@ describe(
         "./protocol": {
           types: "./dist/protocol.d.ts",
           import: "./dist/protocol.js",
+        },
+        "./kernel": {
+          types: "./dist/kernel/index.d.ts",
+          import: "./dist/kernel/index.js",
         },
         "./package.json": "./package.json",
       });

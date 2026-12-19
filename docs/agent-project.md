@@ -18,8 +18,9 @@ Core IPAB `0.1.0` packages (`@ipab/app-protocol`, `@ipab/bundle`,
 and consumed via the `catalog:` protocol in `pnpm-workspace.yaml`. Internal SDK
 dependencies use `workspace:*`: MCP Apps and Web App depend on Layer 0; Open and
 Viewer depend on Layer 0 and MCP Apps (Viewer does not depend on Open). Layer 0
-has one runtime dependency, `@ipab/app-protocol` (`0.1.0` via `catalog:`), and
-the graph is acyclic. The canonical protocol has zero runtime dependencies.
+uses `@ipab/app-protocol` for legacy exports and `@ipab/kernel-client` only for
+the draft `/kernel` export (both `0.1.0` via `catalog:`). `@ipab/kernel` is
+test-only. The graph is acyclic and the protocol has zero runtime dependencies.
 Development consumption of registry CLI/bundle tools is not a package cycle. Do
 not introduce cross-repository relative, `file:`, or `link:` dependencies.
 

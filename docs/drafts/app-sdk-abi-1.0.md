@@ -1,8 +1,9 @@
 # `@ipab/app-sdk` — Kernel ABI 1.0 §5 draft architecture and test plan
 
 **Decision for joint review:** add a Node-only `@ipab/app-sdk/kernel` entry
-point, not a replacement for the `0.1.0` root yet. This is a design, not a
-shipped export. The normative process and pipe contracts are in
+point, not a replacement for the `0.1.0` root yet. This is a
+[feature-branch implementation](./app-sdk-abi-1.0-handoff.md), not a shipped
+export. The normative process and pipe contracts are in
 `ipab-kernel/spec/kernel-abi-1.0.md` §§5.1–5.2; §6 defines event delivery.
 `@ipab/kernel-client@0.1.0` owns the public wire types and workbench API. The
 SDK adapts the child pipes; it does not implement a second control client.
@@ -97,8 +98,9 @@ same one-shot shutdown. Kernel normally sends `stop` then closes stdin; do not
 wait for both. Stop dispatch, reject new emits, abort the shared signal, invoke
 `stop` once and release app resources (including children). Observe pending
 handlers, suppress new replies after cancellation and flush already accepted
-writes. Ignore repeat shutdown triggers. Remove listeners and timers; resolve
-and exit 0 on successful cleanup. No veto.
+writes. Ignore repeat shutdown triggers. Remove stream listeners; resolve and
+exit 0 on successful cleanup. No veto. The process watchdog is unreferenced
+after cleanup so it only fires if other app handles prevent natural exit.
 
 Kernel's five seconds start at its stop decision, not at frame delivery. Use a
 single local four-second watchdog from first observation, including cleanup and

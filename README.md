@@ -25,8 +25,10 @@ Dependencies within this repository use `workspace:*`.
 
 Core IPAB `0.1.0` packages (`@ipab/app-protocol`, `@ipab/bundle`,
 `@ipab/bundle-builder`, `@ipab/cli`, `@ipab/ipfs-store`) are published on npm
-and consumed via `catalog:` in `pnpm-workspace.yaml`. Layer 0 `@ipab/app-sdk`
-depends only on `@ipab/app-protocol` (`0.1.0`), which is owned by core
+and consumed via `catalog:` in `pnpm-workspace.yaml`. The draft Node-only
+[`@ipab/app-sdk/kernel`](./docs/drafts/app-sdk-abi-1.0.md) uses
+`@ipab/kernel-client` (`0.1.0`); it is not published yet. Layer 0's legacy entry
+points depend only on `@ipab/app-protocol` (`0.1.0`), which is owned by core
 `silvermoon-work/ipab`, has zero runtime dependencies, and does not depend on
 the SDK. All four entry points (both packages' root and `/protocol`) share one
 `IpabAbiError` constructor. SDK development or tests consuming core CLI and

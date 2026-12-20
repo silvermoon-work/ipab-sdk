@@ -1390,13 +1390,17 @@ describe(
         const h = makeHarness({ stdout, watchdogMs: SHUTDOWN_WATCHDOG_MS });
         let acceptedAt = 0;
         let stopCalls = 0;
+        let emitRejected = false;
 
         const app: KernelApp = {
-          request(ctx) {
+          request: (_ctx, payload) => payload,
+          notify(ctx) {
             acceptedAt = performance.now();
-            void ctx.emit({ data: b64("stalled-before-stop") }).catch(() => {});
-            // Return immediately so activeTasks finishes and cleanup() enters await writer.flush()
-            return { data: b64("resp-queued") };
+            // Fire-and-forget emit so notify task completes immediately (activeTasks becomes empty)
+            // while the frame remains stalled in SerializedFrameWriter, forcing stop cleanup into writer.flush().
+            void ctx.emit({ data: b64("stalled-before-stop") }).catch(() => {
+              emitRejected = true;
+            });
           },
           stop() {
             stopCalls++;
@@ -1405,17 +1409,22 @@ describe(
 
         const done = runKernelAppWithRuntime(app, h.runtime);
         writeFrame(h.stdin, {
-          kind: "request",
-          id: ID_A,
+          kind: "notify",
           payload: { data: "" },
         });
         await stdout.waitForStall();
-        // Trigger clean stop while the write is stalled -> cleanup() blocks on writer.flush()
+        // Allow notify task to finish so activeTasks is empty before stop enters writer.flush()
+        await new Promise((r) => setTimeout(r, 15));
         writeFrame(h.stdin, { kind: "stop" });
 
         await expect(done).rejects.toThrow(/stdout write timed out/i);
         const elapsedMs = performance.now() - acceptedAt;
         expect(stopCalls).toBe(1);
+        expect(emitRejected).toBe(true);
+        // Direct proof that cleanup() entered writer.flush() and its waiter rejected on write timeout
+        expect(h.getStderrText()).toContain(
+          "stdout flush failed: stdout write timed out",
+        );
         // Must settle near 1s write deadline (not 4s watchdog!)
         expect(elapsedMs).toBeGreaterThanOrEqual(950);
         expect(elapsedMs).toBeLessThanOrEqual(1_250);

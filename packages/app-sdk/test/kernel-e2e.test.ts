@@ -874,7 +874,7 @@ export async function bad(ctx: KernelAppContext): Promise<void> {
 
     it(
       "SDK-B01-03: delivers real trust.changed SSE frames to @ipab/app-sdk/kernel ctx.client across * and trust.changed (with sessions filter) with exact counts and 3-string schema",
-      { timeout: 60_000 },
+      { timeout: 90_000 },
       async () => {
         const runId = randomUUID().slice(0, 8);
         const workRoot = join(
@@ -1266,8 +1266,32 @@ await runKernelApp({
             ],
           });
 
-          // Poll app snapshot until BOTH subscriptions reach the trust fence revision
-          // and wildcard observes the trailing content.headChanged fence
+          // Poll app snapshot until BOTH subscriptions receive a periodic events.checkpoint
+          // whose cursor sequence is >= the post-fence cursor (covering the 15s checkpoint interval)
+          const parseCursor = (
+            cursor: string,
+          ): { boot: string; seq: bigint } => {
+            const sep = cursor.lastIndexOf(":");
+            if (sep <= 0 || sep === cursor.length - 1) {
+              throw new Error(`Unexpected cursor format: ${cursor}`);
+            }
+            return {
+              boot: cursor.slice(0, sep),
+              seq: BigInt(cursor.slice(sep + 1)),
+            };
+          };
+          const postFenceCursor = parseCursor(fenceCommit.cursor);
+          const reachedPostFenceCheckpoint = (
+            checkpoints: readonly string[],
+          ): boolean =>
+            checkpoints.some((c) => {
+              const parsed = parseCursor(c);
+              return (
+                parsed.boot === postFenceCursor.boot &&
+                parsed.seq >= postFenceCursor.seq
+              );
+            });
+
           interface ObservedTrustFrame {
             id: string;
             keys: string[];
@@ -1282,7 +1306,6 @@ await runKernelApp({
             subErrors: string[];
           }
 
-          const expectedFinalRev = String(baselineRev + 4n);
           let snap: SnapshotResult = {
             wildcardEvents: [],
             topicFilteredEvents: [],
@@ -1291,7 +1314,7 @@ await runKernelApp({
             wildcardHeadChanges: [],
             subErrors: [],
           };
-          const deadline = Date.now() + 8_000;
+          const deadline = Date.now() + 25_000;
           while (Date.now() < deadline) {
             const resp = await client.session.request({
               sessionId,
@@ -1299,26 +1322,23 @@ await runKernelApp({
               timeoutMilliseconds: 5_000,
             });
             snap = JSON.parse(unb64(resp.data)) as SnapshotResult;
-            const wildcardSawHeadFence = snap.wildcardHeadChanges.some(
-              (h) => h.headCid === fenceCommit.headCid,
-            );
-            const topicSawTrustFence = snap.topicFilteredEvents.some(
-              (e) => e.data.revision === expectedFinalRev,
-            );
             if (
               snap.subErrors.length > 0 ||
-              (wildcardSawHeadFence && topicSawTrustFence)
+              (reachedPostFenceCheckpoint(snap.wildcardCheckpoints) &&
+                reachedPostFenceCheckpoint(snap.topicFilteredCheckpoints))
             ) {
               break;
             }
-            await new Promise((r) => setTimeout(r, 50));
+            await new Promise((r) => setTimeout(r, 150));
           }
 
           expect(snap.subErrors).toEqual([]);
-          expect(snap.wildcardCheckpoints.length).toBeGreaterThanOrEqual(1);
-          expect(snap.topicFilteredCheckpoints.length).toBeGreaterThanOrEqual(
-            1,
+          expect(reachedPostFenceCheckpoint(snap.wildcardCheckpoints)).toBe(
+            true,
           );
+          expect(
+            reachedPostFenceCheckpoint(snap.topicFilteredCheckpoints),
+          ).toBe(true);
           expect(
             snap.wildcardHeadChanges.some(
               (h) => h.headCid === fenceCommit.headCid,
@@ -1567,6 +1587,166 @@ await runKernelApp({
           }
         } finally {
           await rm(workRoot, { recursive: true, force: true }).catch(() => {});
+        }
+      },
+    );
+
+    it(
+      "B-02-2: enforces shared non-refreshable 4s shutdown budget with real OS child exit across callback-hang and drain-hang races",
+      { timeout: 20_000 },
+      async () => {
+        const childScript = `import { Writable } from "node:stream";
+import { runKernelAppWithRuntime } from "./dist/kernel/runner.js";
+
+const mode = process.env.STALL_MODE;
+let suppressDrain = false;
+class ChildStallWritable extends Writable {
+  constructor() {
+    super({ highWaterMark: 1 });
+  }
+  _write(_chunk, _enc, cb) {
+    process.stderr.write("child-stalled\\n");
+    if (mode === "callback-hang") {
+      return;
+    }
+    suppressDrain = true;
+    queueMicrotask(() => cb());
+  }
+  emit(event, ...args) {
+    if (event === "drain" && suppressDrain) return false;
+    return super.emit(event, ...args);
+  }
+}
+
+await runKernelAppWithRuntime(
+  {
+    async request(ctx) {
+      await ctx.emit({ data: "c3RhbGw" }).catch(() => {
+        process.stderr.write("child-write-rejected\\n");
+      });
+      return { data: "" };
+    },
+    stop() {
+      process.stderr.write("child-cleanup-started\\n");
+      return new Promise(() => {});
+    },
+  },
+  {
+    env: { IPAB_KERNEL_ENDPOINT: "unused" },
+    argv: [],
+    stdin: process.stdin,
+    stdout: new ChildStallWritable(),
+    stderr: process.stderr,
+    setExitCode: (code) => {
+      process.exitCode = code;
+    },
+    forceExit: (code) => {
+      process.exit(code);
+    },
+  },
+);`;
+
+        // Case 1: callback-hang — stop + EOF BEFORE 1s write timeout; write timeout must NOT refresh 4s budget
+        {
+          const child = spawn(
+            process.execPath,
+            ["--input-type=module", "-e", childScript],
+            {
+              cwd: packageRoot,
+              env: { STALL_MODE: "callback-hang" },
+              stdio: ["pipe", "pipe", "pipe"],
+            },
+          );
+          let stderr = "";
+          let stopSentAt = 0;
+          const stalled = new Promise<void>((resolve) => {
+            child.stderr.on("data", (buf: Buffer) => {
+              stderr += buf.toString("utf8");
+              if (stopSentAt === 0 && stderr.includes("child-stalled")) {
+                stopSentAt = performance.now();
+                child.stdin.write('{"kind":"stop"}\n{"kind":"stop"}\n');
+                child.stdin.end();
+                resolve();
+              }
+            });
+          });
+
+          const closePromise = once(child, "close");
+          child.stdin.write(
+            `${JSON.stringify({
+              kind: "request",
+              id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+              payload: { data: "" },
+            })}\n`,
+          );
+          await stalled;
+          const [code, signal] = (await once(child, "exit")) as [
+            number | null,
+            NodeJS.Signals | null,
+          ];
+          const elapsedMs = performance.now() - stopSentAt;
+          await closePromise;
+
+          expect(code).toBe(1);
+          expect(signal).toBeNull();
+          expect(elapsedMs).toBeGreaterThanOrEqual(3_950);
+          expect(elapsedMs).toBeLessThanOrEqual(4_200);
+          expect(stderr).toContain("child-write-rejected");
+          expect(stderr.match(/child-cleanup-started/g) ?? []).toHaveLength(1);
+        }
+
+        // Case 2: drain-hang — 1s write timeout BEFORE stop + EOF; late stop/EOF must NOT refresh 4s budget
+        {
+          const child = spawn(
+            process.execPath,
+            ["--input-type=module", "-e", childScript],
+            {
+              cwd: packageRoot,
+              env: { STALL_MODE: "drain-hang" },
+              stdio: ["pipe", "pipe", "pipe"],
+            },
+          );
+          let stderr = "";
+          let cleanupStartedAt = 0;
+          const cleanupStarted = new Promise<void>((resolve) => {
+            child.stderr.on("data", (buf: Buffer) => {
+              stderr += buf.toString("utf8");
+              if (
+                cleanupStartedAt === 0 &&
+                stderr.includes("child-cleanup-started")
+              ) {
+                cleanupStartedAt = performance.now();
+                setTimeout(() => {
+                  child.stdin.write('{"kind":"stop"}\n{"kind":"stop"}\n');
+                  child.stdin.end();
+                }, 300);
+                resolve();
+              }
+            });
+          });
+
+          const closePromise = once(child, "close");
+          child.stdin.write(
+            `${JSON.stringify({
+              kind: "request",
+              id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+              payload: { data: "" },
+            })}\n`,
+          );
+          await cleanupStarted;
+          const [code, signal] = (await once(child, "exit")) as [
+            number | null,
+            NodeJS.Signals | null,
+          ];
+          const elapsedMs = performance.now() - cleanupStartedAt;
+          await closePromise;
+
+          expect(code).toBe(1);
+          expect(signal).toBeNull();
+          expect(elapsedMs).toBeGreaterThanOrEqual(3_950);
+          expect(elapsedMs).toBeLessThanOrEqual(4_200);
+          expect(stderr).toContain("child-write-rejected");
+          expect(stderr.match(/child-cleanup-started/g) ?? []).toHaveLength(1);
         }
       },
     );

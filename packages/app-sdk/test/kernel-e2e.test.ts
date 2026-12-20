@@ -1429,10 +1429,12 @@ await runKernelApp({
             [
               "--input-type=module",
               "-e",
-              `import { appendFileSync } from "node:fs";
+              `import { writeFileSync } from "node:fs";
 import { runKernelApp } from "@ipab/app-sdk/kernel";
 const obsPath = process.env.OBS_PATH;
-const log = (entry) => appendFileSync(obsPath, JSON.stringify({ ...entry, at: performance.now() }) + "\\n", "utf8");
+const obs = [];
+const log = (entry) => obs.push({ ...entry, at: performance.now() });
+const flushObs = () => writeFileSync(obsPath, obs.map((e) => JSON.stringify(e)).join("\\n") + "\\n", "utf8");
 const chunk = Buffer.alloc(48_000, 0x41).toString("base64url");
 await runKernelApp({
   async request(ctx) {
@@ -1458,6 +1460,7 @@ await runKernelApp({
     process.stderr.write("b02-07-cleanup-started\\n");
     await new Promise((r) => setTimeout(r, 150));
     log({ type: "cleanup-end" });
+    flushObs();
   },
 });`,
             ],
@@ -1592,8 +1595,8 @@ await runKernelApp({
     );
 
     it(
-      "B-02-2: enforces shared non-refreshable 4s shutdown budget with real OS child exit across callback-hang and drain-hang races",
-      { timeout: 20_000 },
+      "B-02-2: enforces shared non-refreshable 4s shutdown budget (<=4100ms) with real OS child exit across full 2x3 matrix",
+      { timeout: 60_000 },
       async () => {
         const childScript = `import { Writable } from "node:stream";
 import { runKernelAppWithRuntime } from "./dist/kernel/runner.js";
@@ -1605,7 +1608,7 @@ class ChildStallWritable extends Writable {
     super({ highWaterMark: 1 });
   }
   _write(_chunk, _enc, cb) {
-    process.stderr.write("child-stalled\\n");
+    process.stderr.write("child-stalled:" + (performance.timeOrigin + performance.now()).toFixed(3) + "\\n");
     if (mode === "callback-hang") {
       return;
     }
@@ -1627,7 +1630,7 @@ await runKernelAppWithRuntime(
       return { data: "" };
     },
     stop() {
-      process.stderr.write("child-cleanup-started\\n");
+      process.stderr.write("child-cleanup-started:" + (performance.timeOrigin + performance.now()).toFixed(3) + "\\n");
       return new Promise(() => {});
     },
   },
@@ -1646,27 +1649,70 @@ await runKernelAppWithRuntime(
   },
 );`;
 
-        // Case 1: callback-hang — stop + EOF BEFORE 1s write timeout; write timeout must NOT refresh 4s budget
-        {
+        type ChildStallMode = "callback-hang" | "drain-hang";
+        type RaceOrder =
+          "stop-eof-first" | "timeout-first" | "near-simultaneous";
+
+        const runMatrixCase = async (
+          mode: ChildStallMode,
+          order: RaceOrder,
+        ): Promise<void> => {
           const child = spawn(
             process.execPath,
             ["--input-type=module", "-e", childScript],
             {
               cwd: packageRoot,
-              env: { STALL_MODE: "callback-hang" },
+              env: { STALL_MODE: mode },
               stdio: ["pipe", "pipe", "pipe"],
             },
           );
           let stderr = "";
-          let stopSentAt = 0;
-          const stalled = new Promise<void>((resolve) => {
+          let stallHandled = false;
+          let cleanupObservedMono = 0;
+          let cleanupObservedEpoch = 0;
+          let childCleanupEpoch = 0;
+          let lateStopTimer: ReturnType<typeof setTimeout> | undefined;
+
+          const cleanupObserved = new Promise<void>((resolve) => {
             child.stderr.on("data", (buf: Buffer) => {
+              const observedMono = performance.now();
+              const observedEpoch = performance.timeOrigin + observedMono;
               stderr += buf.toString("utf8");
-              if (stopSentAt === 0 && stderr.includes("child-stalled")) {
-                stopSentAt = performance.now();
-                child.stdin.write('{"kind":"stop"}\n{"kind":"stop"}\n');
-                child.stdin.end();
-                resolve();
+
+              if (!stallHandled && stderr.includes("child-stalled:")) {
+                stallHandled = true;
+                if (order === "stop-eof-first") {
+                  child.stdin.write('{"kind":"stop"}\n{"kind":"stop"}\n');
+                  child.stdin.end();
+                } else if (order === "near-simultaneous") {
+                  lateStopTimer = setTimeout(() => {
+                    if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+                      child.stdin.write('{"kind":"stop"}\n');
+                      child.stdin.end();
+                    }
+                  }, 1_000);
+                }
+              }
+
+              if (cleanupObservedMono === 0) {
+                const match = /child-cleanup-started:([0-9.]+)/.exec(stderr);
+                if (match) {
+                  cleanupObservedMono = observedMono;
+                  cleanupObservedEpoch = observedEpoch;
+                  childCleanupEpoch = Number(match[1]);
+                  if (order === "timeout-first") {
+                    lateStopTimer = setTimeout(() => {
+                      if (
+                        !child.stdin.destroyed &&
+                        !child.stdin.writableEnded
+                      ) {
+                        child.stdin.write('{"kind":"stop"}\n{"kind":"stop"}\n');
+                        child.stdin.end();
+                      }
+                    }, 300);
+                  }
+                  resolve();
+                }
               }
             });
           });
@@ -1679,74 +1725,49 @@ await runKernelAppWithRuntime(
               payload: { data: "" },
             })}\n`,
           );
-          await stalled;
+
+          await cleanupObserved;
           const [code, signal] = (await once(child, "exit")) as [
             number | null,
             NodeJS.Signals | null,
           ];
-          const elapsedMs = performance.now() - stopSentAt;
+          const exitMono = performance.now();
+          if (lateStopTimer !== undefined) {
+            clearTimeout(lateStopTimer);
+          }
           await closePromise;
 
-          expect(code).toBe(1);
-          expect(signal).toBeNull();
-          expect(elapsedMs).toBeGreaterThanOrEqual(3_950);
-          expect(elapsedMs).toBeLessThanOrEqual(4_200);
-          expect(stderr).toContain("child-write-rejected");
-          expect(stderr.match(/child-cleanup-started/g) ?? []).toHaveLength(1);
-        }
-
-        // Case 2: drain-hang — 1s write timeout BEFORE stop + EOF; late stop/EOF must NOT refresh 4s budget
-        {
-          const child = spawn(
-            process.execPath,
-            ["--input-type=module", "-e", childScript],
-            {
-              cwd: packageRoot,
-              env: { STALL_MODE: "drain-hang" },
-              stdio: ["pipe", "pipe", "pipe"],
-            },
+          const elapsedMs = exitMono - cleanupObservedMono;
+          const clockSkewMs = Math.abs(
+            cleanupObservedEpoch - childCleanupEpoch,
           );
-          let stderr = "";
-          let cleanupStartedAt = 0;
-          const cleanupStarted = new Promise<void>((resolve) => {
-            child.stderr.on("data", (buf: Buffer) => {
-              stderr += buf.toString("utf8");
-              if (
-                cleanupStartedAt === 0 &&
-                stderr.includes("child-cleanup-started")
-              ) {
-                cleanupStartedAt = performance.now();
-                setTimeout(() => {
-                  child.stdin.write('{"kind":"stop"}\n{"kind":"stop"}\n');
-                  child.stdin.end();
-                }, 300);
-                resolve();
-              }
-            });
-          });
 
-          const closePromise = once(child, "close");
-          child.stdin.write(
-            `${JSON.stringify({
-              kind: "request",
-              id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
-              payload: { data: "" },
-            })}\n`,
-          );
-          await cleanupStarted;
-          const [code, signal] = (await once(child, "exit")) as [
-            number | null,
-            NodeJS.Signals | null,
-          ];
-          const elapsedMs = performance.now() - cleanupStartedAt;
-          await closePromise;
-
-          expect(code).toBe(1);
-          expect(signal).toBeNull();
-          expect(elapsedMs).toBeGreaterThanOrEqual(3_950);
-          expect(elapsedMs).toBeLessThanOrEqual(4_200);
+          expect(code, `${mode}/${order} exit code`).toBe(1);
+          expect(signal, `${mode}/${order} signal`).toBeNull();
+          expect(
+            clockSkewMs,
+            `${mode}/${order} cross-process alignment error <= 10ms`,
+          ).toBeLessThanOrEqual(10);
+          expect(
+            elapsedMs,
+            `${mode}/${order} elapsed >= 3950ms`,
+          ).toBeGreaterThanOrEqual(3_950);
+          expect(
+            elapsedMs,
+            `${mode}/${order} elapsed <= 4100ms`,
+          ).toBeLessThanOrEqual(4_100);
           expect(stderr).toContain("child-write-rejected");
-          expect(stderr.match(/child-cleanup-started/g) ?? []).toHaveLength(1);
+          expect(stderr.match(/child-cleanup-started:/g) ?? []).toHaveLength(1);
+        };
+
+        for (const mode of ["callback-hang", "drain-hang"] as const) {
+          for (const order of [
+            "stop-eof-first",
+            "timeout-first",
+            "near-simultaneous",
+          ] as const) {
+            await runMatrixCase(mode, order);
+          }
         }
       },
     );

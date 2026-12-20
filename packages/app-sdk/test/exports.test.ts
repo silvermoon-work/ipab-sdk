@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import * as appProtocol from "@ipab/app-protocol";
 import * as appProtocolSubpath from "@ipab/app-protocol/protocol";
@@ -55,6 +56,25 @@ describe(
         },
         "./package.json": "./package.json",
       });
+    });
+
+    it("SDK-B01-01: resolves exact @ipab/kernel-client@0.3.0 and @ipab/kernel@0.3.0 without dual-version fallback", async () => {
+      const kernelClientRoot = dirname(
+        dirname(fileURLToPath(import.meta.resolve("@ipab/kernel-client"))),
+      );
+      const kernelRoot = dirname(
+        dirname(fileURLToPath(import.meta.resolve("@ipab/kernel"))),
+      );
+      const kernelClientPkg = JSON.parse(
+        await readFile(join(kernelClientRoot, "package.json"), "utf8"),
+      ) as { version?: string };
+      const kernelPkg = JSON.parse(
+        await readFile(join(kernelRoot, "package.json"), "utf8"),
+      ) as { version?: string };
+
+      expect(kernelClientPkg.version).toBe("0.3.0");
+      expect(kernelPkg.version).toBe("0.3.0");
+      expect(IPAB_ABI_VERSION).toBe(1);
     });
 
     it("exports authoritative ABI constants and does not export BundleInspection", () => {

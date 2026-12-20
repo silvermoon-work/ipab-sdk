@@ -20,7 +20,7 @@ for (const name of names) {
   if (name === "@ipab/app-sdk") {
     assert.deepEqual(pkg.dependencies, {
       "@ipab/app-protocol": "0.1.0",
-      "@ipab/kernel-client": "0.1.0",
+      "@ipab/kernel-client": "0.3.0",
     });
     for (const field of [
       "optionalDependencies",
@@ -68,6 +68,14 @@ const sdkProtocol = await import("@ipab/app-sdk/protocol");
 const sdkKernel = await import("@ipab/app-sdk/kernel");
 assert.equal(typeof sdkKernel.runKernelApp, "function");
 const sdkRequire = createRequire(import.meta.resolve("@ipab/app-sdk"));
+const sdkPkgRoot = dirname(sdkRequire.resolve("@ipab/app-sdk/package.json"));
+const kernelClientManifest = JSON.parse(
+  await readFile(
+    resolve(sdkPkgRoot, "..", "kernel-client", "package.json"),
+    "utf8",
+  ),
+);
+assert.equal(kernelClientManifest.version, "0.3.0");
 const protocolManifestPath = sdkRequire.resolve(
   "@ipab/app-protocol/package.json",
 );

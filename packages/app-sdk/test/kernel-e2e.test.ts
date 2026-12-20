@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   createHash,
@@ -9,12 +9,14 @@ import {
 } from "node:crypto";
 import {
   chmod,
+  cp,
   mkdir,
   readdir,
   readFile,
   rm,
   writeFile,
 } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -158,7 +160,7 @@ describe(
 
     it(
       "runs a real authorized .mjs app bundle importing @ipab/app-sdk/kernel against a live ipab-kernel daemon",
-      { timeout: 30_000 },
+      { timeout: 60_000 },
       async () => {
         const runId = randomUUID().slice(0, 8);
         const workRoot = join(packageRoot, ".test-work", `kernel-e2e-${runId}`);
@@ -206,6 +208,22 @@ describe(
 
           const hostInfo = await client.kernel.inspect();
           expect(hostInfo.abiVersion).toMatch(/^1\./);
+          expect(hostInfo.implementation.version).toBe("0.3.0");
+
+          const kernelRoot = dirname(
+            dirname(fileURLToPath(import.meta.resolve("@ipab/kernel"))),
+          );
+          const clientRoot = dirname(
+            dirname(fileURLToPath(import.meta.resolve("@ipab/kernel-client"))),
+          );
+          const installedKernelPkg = JSON.parse(
+            await readFile(join(kernelRoot, "package.json"), "utf8"),
+          ) as { version?: string };
+          const installedClientPkg = JSON.parse(
+            await readFile(join(clientRoot, "package.json"), "utf8"),
+          ) as { version?: string };
+          expect(installedKernelPkg.version).toBe("0.3.0");
+          expect(installedClientPkg.version).toBe("0.3.0");
 
           // 1. Install cold-root-signed Roster authorizing this device's hot key
           const rosterJws = signCompactJws(coldRoot, "ipab-roster-v1+jws", {
@@ -540,6 +558,754 @@ await runKernelApp({
             console.error(daemonStderr.join(""));
           }
         }
+      },
+    );
+
+    it(
+      "SDK-B01-02: packed @ipab/app-sdk/kernel artifact typechecks against 0.3.0 ctx.client including trust.changed narrowing and negative cases",
+      { timeout: 30_000 },
+      async () => {
+        const runId = randomUUID().slice(0, 8);
+        const workRoot = join(
+          packageRoot,
+          ".test-work",
+          `type-consumer-${runId}`,
+        );
+        const tarballPath = join(workRoot, "app-sdk.tgz");
+        const consumerDir = join(workRoot, "consumer");
+        const sdkDest = join(consumerDir, "node_modules", "@ipab", "app-sdk");
+        const clientDest = join(
+          consumerDir,
+          "node_modules",
+          "@ipab",
+          "kernel-client",
+        );
+        const protocolDest = join(
+          consumerDir,
+          "node_modules",
+          "@ipab",
+          "app-protocol",
+        );
+
+        await mkdir(sdkDest, { recursive: true });
+        await mkdir(dirname(clientDest), { recursive: true });
+
+        try {
+          const req = createRequire(resolve(packageRoot, "package.json"));
+          const pnpmExec = process.env.npm_execpath;
+          const packResult =
+            pnpmExec && !/\.[cm]?js$/i.test(pnpmExec)
+              ? spawnSync(pnpmExec, ["pack", "--out", tarballPath], {
+                  cwd: packageRoot,
+                  encoding: "utf8",
+                })
+              : pnpmExec
+                ? spawnSync(
+                    process.execPath,
+                    [pnpmExec, "pack", "--out", tarballPath],
+                    {
+                      cwd: packageRoot,
+                      encoding: "utf8",
+                    },
+                  )
+                : spawnSync("pnpm", ["pack", "--out", tarballPath], {
+                    cwd: packageRoot,
+                    encoding: "utf8",
+                    shell: process.platform === "win32",
+                  });
+          expect(packResult.status).toBe(0);
+
+          const tarResult = spawnSync(
+            "tar",
+            ["-xzf", tarballPath, "--strip-components=1", "-C", sdkDest],
+            { encoding: "utf8" },
+          );
+          expect(tarResult.status).toBe(0);
+
+          const packedPkg = JSON.parse(
+            await readFile(join(sdkDest, "package.json"), "utf8"),
+          ) as {
+            dependencies?: Record<string, string>;
+            optionalDependencies?: Record<string, string>;
+            peerDependencies?: Record<string, string>;
+          };
+          expect(packedPkg.dependencies?.["@ipab/kernel-client"]).toBe("0.3.0");
+          expect(Object.keys(packedPkg.optionalDependencies ?? {})).toEqual([]);
+          expect(Object.keys(packedPkg.peerDependencies ?? {})).toEqual([]);
+
+          const clientPkgRoot = dirname(
+            dirname(fileURLToPath(import.meta.resolve("@ipab/kernel-client"))),
+          );
+          const protocolPkgRoot = dirname(
+            req.resolve("@ipab/app-protocol/package.json"),
+          );
+          const typesNodeRoot = dirname(
+            req.resolve("@types/node/package.json"),
+          );
+          const typesNodeDest = join(
+            consumerDir,
+            "node_modules",
+            "@types",
+            "node",
+          );
+          const typesNodeReq = createRequire(
+            join(typesNodeRoot, "package.json"),
+          );
+          const undiciTypesRoot = dirname(
+            typesNodeReq.resolve("undici-types/package.json"),
+          );
+          const undiciTypesDest = join(
+            consumerDir,
+            "node_modules",
+            "undici-types",
+          );
+          await mkdir(dirname(typesNodeDest), { recursive: true });
+          await cp(clientPkgRoot, clientDest, {
+            recursive: true,
+            dereference: true,
+          });
+          await cp(protocolPkgRoot, protocolDest, {
+            recursive: true,
+            dereference: true,
+          });
+          await cp(typesNodeRoot, typesNodeDest, {
+            recursive: true,
+            dereference: true,
+          });
+          await cp(undiciTypesRoot, undiciTypesDest, {
+            recursive: true,
+            dereference: true,
+          });
+
+          const tscBin = req.resolve("typescript/bin/tsc");
+
+          await writeFile(
+            join(consumerDir, "tsconfig.json"),
+            JSON.stringify(
+              {
+                compilerOptions: {
+                  target: "ES2023",
+                  module: "NodeNext",
+                  moduleResolution: "NodeNext",
+                  types: ["node"],
+                  strict: true,
+                  noEmit: true,
+                  skipLibCheck: false,
+                },
+                include: ["consumer.ts"],
+              },
+              null,
+              2,
+            ),
+            "utf8",
+          );
+
+          await writeFile(
+            join(consumerDir, "consumer.ts"),
+            `import { runKernelApp, type KernelApp } from "@ipab/app-sdk/kernel";
+
+const app: KernelApp = {
+  async request(ctx, payload) {
+    const started = await ctx.client.session.start({ appCid: "cid", argv: [] });
+    const sessionId: string = started.process.sessionId;
+    await ctx.client.session.notify({ sessionId, payload });
+    const reply = await ctx.client.session.request({
+      sessionId,
+      payload,
+      timeoutMilliseconds: 5_000,
+    });
+    await ctx.client.session.stop({ sessionId });
+
+    for await (const ev of ctx.client.subscribeEvents({
+      topics: ["trust.changed"],
+      sessions: [sessionId],
+      signal: ctx.signal,
+    })) {
+      if (ev.event === "trust.changed") {
+        const revision: string = ev.data.revision;
+        const epoch: string = ev.data.epoch;
+        const generation: string = ev.data.generation;
+        void [revision, epoch, generation];
+        // @ts-expect-error trust.changed must not expose deviceId
+        void ev.data.deviceId;
+        // @ts-expect-error trust.changed must not expose appCid
+        void ev.data.appCid;
+      }
+    }
+    return reply;
+  },
+};
+
+export function boot(): Promise<void> {
+  return runKernelApp(app);
+}
+`,
+            "utf8",
+          );
+
+          const positiveCheck = spawnSync(
+            process.execPath,
+            [
+              tscBin,
+              "--noEmit",
+              "--project",
+              join(consumerDir, "tsconfig.json"),
+            ],
+            { cwd: consumerDir, encoding: "utf8" },
+          );
+          expect(
+            positiveCheck.status,
+            positiveCheck.stderr || positiveCheck.stdout,
+          ).toBe(0);
+
+          // Standalone negative file must fail typecheck (proving ev.data is not any)
+          await writeFile(
+            join(consumerDir, "tsconfig.negative.json"),
+            JSON.stringify(
+              {
+                compilerOptions: {
+                  target: "ES2023",
+                  module: "NodeNext",
+                  moduleResolution: "NodeNext",
+                  types: ["node"],
+                  strict: true,
+                  noEmit: true,
+                  skipLibCheck: false,
+                },
+                include: ["negative.ts"],
+              },
+              null,
+              2,
+            ),
+            "utf8",
+          );
+          await writeFile(
+            join(consumerDir, "negative.ts"),
+            `import type { KernelAppContext } from "@ipab/app-sdk/kernel";
+
+export async function bad(ctx: KernelAppContext): Promise<void> {
+  for await (const ev of ctx.client.subscribeEvents({
+    topics: ["trust.changed"],
+    sessions: [],
+  })) {
+    if (ev.event === "trust.changed") {
+      const leaked: string = ev.data.deviceId;
+      void leaked;
+    }
+  }
+}
+`,
+            "utf8",
+          );
+          const negativeCheck = spawnSync(
+            process.execPath,
+            [
+              tscBin,
+              "--noEmit",
+              "--project",
+              join(consumerDir, "tsconfig.negative.json"),
+            ],
+            { cwd: consumerDir, encoding: "utf8" },
+          );
+          expect(negativeCheck.status).not.toBe(0);
+          expect(negativeCheck.stdout + negativeCheck.stderr).toMatch(
+            /deviceId/,
+          );
+        } finally {
+          await rm(workRoot, { recursive: true, force: true }).catch(() => {});
+        }
+      },
+    );
+
+    it(
+      "SDK-B01-03: delivers real trust.changed SSE frames to @ipab/app-sdk/kernel ctx.client across * and trust.changed (with sessions filter) with exact counts and 3-string schema",
+      { timeout: 60_000 },
+      async () => {
+        const runId = randomUUID().slice(0, 8);
+        const workRoot = join(
+          packageRoot,
+          ".test-work",
+          `kernel-trust-sse-${runId}`,
+        );
+        const stateDir = join(workRoot, "state");
+        const trustDir = join(workRoot, "trust-root");
+        const rootJwkPath = join(trustDir, "root.jwk");
+
+        await mkdir(stateDir, { recursive: true, mode: 0o700 });
+        await mkdir(trustDir, { recursive: true, mode: 0o700 });
+
+        const coldRoot = generateEd25519Identity();
+        const hotDevice = generateEd25519Identity();
+        const extraDevice = generateEd25519Identity();
+        await writeFile(
+          rootJwkPath,
+          JSON.stringify(coldRoot.publicJwk),
+          "utf8",
+        );
+        await chmod(rootJwkPath, 0o400);
+
+        const daemon = spawnKernel(
+          [
+            "--state-dir",
+            stateDir,
+            "--trust-root",
+            rootJwkPath,
+            "--init-trust",
+            "--node-bin",
+            process.execPath,
+          ],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+
+        try {
+          const client = new KernelClient({ stateDir });
+          await waitForDaemonReady(client, 10_000);
+
+          const hostInfo = await client.kernel.inspect();
+          expect(hostInfo.implementation.version).toBe("0.3.0");
+
+          const roster1Jws = signCompactJws(coldRoot, "ipab-roster-v1+jws", {
+            root: coldRoot.keyId,
+            generation: "1",
+            epoch: "1",
+            members: [
+              { deviceId: hostInfo.deviceId, key: hotDevice.publicJwk },
+            ],
+          });
+          await client.trust.install({ roster: roster1Jws });
+
+          const kernelClientEntryPath = fileURLToPath(
+            import.meta.resolve("@ipab/kernel-client"),
+          );
+          const kernelClientRoot = dirname(dirname(kernelClientEntryPath));
+          const kernelClientPkgPath = join(kernelClientRoot, "package.json");
+
+          const entryMjs = `import { runKernelApp } from "@ipab/app-sdk/kernel";
+
+const b64 = (s) => Buffer.from(s, "utf8").toString("base64url");
+const unb64 = (s) => Buffer.from(s, "base64url").toString("utf8");
+
+const wildcardEvents = [];
+const topicFilteredEvents = [];
+const subErrors = [];
+const subAbort = new AbortController();
+
+function startSub(target, options) {
+  return (async () => {
+    try {
+      for await (const ev of options.client.subscribeEvents(options.params)) {
+        if (ev.event === "trust.changed") {
+          target.push({
+            id: ev.id,
+            keys: Object.keys(ev.data).sort(),
+            data: ev.data,
+          });
+        }
+      }
+    } catch (err) {
+      if (!subAbort.signal.aborted) {
+        subErrors.push(String(err));
+      }
+    }
+  })();
+}
+
+await runKernelApp({
+  async request(ctx, payload) {
+    const req = JSON.parse(unb64(payload.data));
+    if (req.cmd === "start-subs") {
+      startSub(wildcardEvents, {
+        client: ctx.client,
+        params: {
+          topics: ["*"],
+          sessions: ["*"],
+          lastEventId: req.cursor,
+          signal: subAbort.signal,
+        },
+      });
+      startSub(topicFilteredEvents, {
+        client: ctx.client,
+        params: {
+          topics: ["trust.changed"],
+          sessions: [req.sessionId],
+          lastEventId: req.cursor,
+          signal: subAbort.signal,
+        },
+      });
+      return { data: b64(JSON.stringify({ started: true })) };
+    }
+    if (req.cmd === "snapshot") {
+      return {
+        data: b64(
+          JSON.stringify({
+            wildcardEvents,
+            topicFilteredEvents,
+            subErrors,
+          }),
+        ),
+      };
+    }
+    return { data: b64("{}") };
+  },
+  stop() {
+    subAbort.abort();
+  },
+});
+`;
+
+          const bundleFiles: Array<{ bundlePath: string; content: Buffer }> = [
+            {
+              bundlePath: "/trust-app/.bundle.yaml",
+              content: Buffer.from(
+                [
+                  "title: Trust SSE E2E App",
+                  "description: Real trust.changed SSE consumer for SDK-B01-03",
+                  "entry: entry.mjs",
+                  "type: type.yaml",
+                  "preview: preview.json",
+                  "",
+                ].join("\n"),
+                "utf8",
+              ),
+            },
+            {
+              bundlePath: "/trust-app/type.yaml",
+              content: Buffer.from("contentType: application/json\n", "utf8"),
+            },
+            {
+              bundlePath: "/trust-app/preview.json",
+              content: Buffer.from(
+                JSON.stringify({ title: "Trust SSE E2E App" }),
+                "utf8",
+              ),
+            },
+            {
+              bundlePath: "/trust-app/entry.mjs",
+              content: Buffer.from(entryMjs, "utf8"),
+            },
+            {
+              bundlePath: "/trust-app/node_modules/@ipab/app-sdk/package.json",
+              content: await readFile(join(packageRoot, "package.json")),
+            },
+            ...(await collectJsFiles(
+              join(packageRoot, "dist", "kernel"),
+              "/trust-app/node_modules/@ipab/app-sdk/dist/kernel",
+            )),
+            {
+              bundlePath:
+                "/trust-app/node_modules/@ipab/kernel-client/package.json",
+              content: await readFile(kernelClientPkgPath),
+            },
+            ...(await collectJsFiles(
+              join(kernelClientRoot, "dist"),
+              "/trust-app/node_modules/@ipab/kernel-client/dist",
+            )),
+          ];
+
+          const changes: Change[] = [];
+          for (const file of bundleFiles) {
+            const receipt = await client.uploadFile(file.content);
+            changes.push({
+              kind: "bind",
+              path: file.bundlePath,
+              cid: receipt.cid,
+              expect: { kind: "absent" },
+            });
+          }
+          // Also upload a separate target file to get a valid distinct CID for approve/revoke mutations
+          const targetReceipt = await client.uploadFile(
+            Buffer.from("trust-target-payload", "utf8"),
+          );
+          const targetCid = targetReceipt.cid;
+
+          const commit = await client.content.commit({
+            expectedHead: hostInfo.headCid,
+            changes,
+          });
+          const inspection = await client.content.inspect({
+            target: { root: commit.headCid, path: "/trust-app" },
+          });
+          const appCid = inspection.cid;
+
+          const appVerdict = await client.trust.evaluate({
+            appCid,
+            deviceId: hostInfo.deviceId,
+          });
+          await client.trust.apply({
+            decision: signCompactJws(hotDevice, "ipab-decision-v1+jws", {
+              root: coldRoot.keyId,
+              epoch: appVerdict.epoch,
+              appCid,
+              deviceId: null,
+              action: "approve",
+              counter: "1",
+              barrier: appVerdict.barrier,
+            }),
+          });
+
+          const started = await client.session.start({ appCid, argv: [] });
+          const { sessionId } = started.process;
+
+          // Capture baseline cursor and revision BEFORE mutations
+          const baseline = await client.kernel.inspect();
+          const initialEval = await client.trust.evaluate({
+            appCid: targetCid,
+            deviceId: hostInfo.deviceId,
+          });
+
+          await client.session.request({
+            sessionId,
+            payload: {
+              data: b64(
+                JSON.stringify({
+                  cmd: "start-subs",
+                  cursor: baseline.cursor,
+                  sessionId,
+                }),
+              ),
+            },
+            timeoutMilliseconds: 10_000,
+          });
+
+          // Mutation 1: fresh approve of targetCid -> +1 frame
+          const approve1Jws = signCompactJws(
+            hotDevice,
+            "ipab-decision-v1+jws",
+            {
+              root: coldRoot.keyId,
+              epoch: initialEval.epoch,
+              appCid: targetCid,
+              deviceId: null,
+              action: "approve",
+              counter: "1",
+              barrier: initialEval.barrier,
+            },
+          );
+          const m1 = await client.trust.apply({ decision: approve1Jws });
+          expect(m1.changed).toBe(true);
+
+          // Control A: idempotent re-apply -> 0 frames
+          const idem1 = await client.trust.apply({ decision: approve1Jws });
+          expect(idem1.changed).toBe(false);
+
+          // Control B: invalid signature -> error, 0 frames
+          const badSigJws = `${approve1Jws.slice(0, -4)}AAAA`;
+          await expect(
+            client.trust.apply({ decision: badSigJws }),
+          ).rejects.toThrow();
+
+          // Mutation 2: fresh revoke of targetCid -> +1 frame
+          const revoke1Jws = signCompactJws(hotDevice, "ipab-decision-v1+jws", {
+            root: coldRoot.keyId,
+            epoch: initialEval.epoch,
+            appCid: targetCid,
+            deviceId: null,
+            action: "revoke",
+            counter: "2",
+          });
+          const m2 = await client.trust.apply({ decision: revoke1Jws });
+          expect(m2.changed).toBe(true);
+
+          // Mutation 3: substantive Roster change (generation 2, add member) -> +1 frame
+          const roster2Members = [
+            { deviceId: hostInfo.deviceId, key: hotDevice.publicJwk },
+            {
+              deviceId: randomUUID(),
+              key: extraDevice.publicJwk,
+            },
+          ].sort((a, b) => (a.deviceId < b.deviceId ? -1 : 1));
+          const roster2Jws = signCompactJws(coldRoot, "ipab-roster-v1+jws", {
+            root: coldRoot.keyId,
+            generation: "2",
+            epoch: "1",
+            members: roster2Members,
+          });
+          const m3 = await client.trust.install({ roster: roster2Jws });
+          expect(m3.generation).toBe("2");
+
+          // Control C: idempotent re-install of generation 2 roster -> 0 frames
+          await client.trust.install({ roster: roster2Jws });
+
+          // Mutation 4 (Fence): fresh approve of targetCid counter 3 -> +1 frame
+          const fenceJws = signCompactJws(hotDevice, "ipab-decision-v1+jws", {
+            root: coldRoot.keyId,
+            epoch: initialEval.epoch,
+            appCid: targetCid,
+            deviceId: null,
+            action: "approve",
+            counter: "3",
+            barrier: initialEval.barrier,
+          });
+          const m4 = await client.trust.apply({ decision: fenceJws });
+          expect(m4.changed).toBe(true);
+
+          // Poll app snapshot until both subscriptions receive all 4 raw frames
+          interface ObservedTrustFrame {
+            id: string;
+            keys: string[];
+            data: { revision: string; epoch: string; generation: string };
+          }
+          interface SnapshotResult {
+            wildcardEvents: ObservedTrustFrame[];
+            topicFilteredEvents: ObservedTrustFrame[];
+            subErrors: string[];
+          }
+
+          let snap: SnapshotResult = {
+            wildcardEvents: [],
+            topicFilteredEvents: [],
+            subErrors: [],
+          };
+          const deadline = Date.now() + 8_000;
+          while (Date.now() < deadline) {
+            const resp = await client.session.request({
+              sessionId,
+              payload: { data: b64(JSON.stringify({ cmd: "snapshot" })) },
+              timeoutMilliseconds: 5_000,
+            });
+            snap = JSON.parse(unb64(resp.data)) as SnapshotResult;
+            if (
+              snap.subErrors.length > 0 ||
+              (snap.wildcardEvents.length >= 4 &&
+                snap.topicFilteredEvents.length >= 4)
+            ) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 50));
+          }
+
+          expect(snap.subErrors).toEqual([]);
+          expect(snap.wildcardEvents).toHaveLength(4);
+          expect(snap.topicFilteredEvents).toHaveLength(4);
+
+          const u64Pattern = /^(0|[1-9][0-9]*)$/;
+          for (const frames of [
+            snap.wildcardEvents,
+            snap.topicFilteredEvents,
+          ]) {
+            let prevRev: bigint | null = null;
+            for (const frame of frames) {
+              expect(frame.keys).toEqual(["epoch", "generation", "revision"]);
+              expect(frame.data.revision).toMatch(u64Pattern);
+              expect(frame.data.epoch).toMatch(u64Pattern);
+              expect(frame.data.generation).toMatch(u64Pattern);
+              const rev = BigInt(frame.data.revision);
+              if (prevRev !== null) {
+                expect(rev).toBe(prevRev + 1n);
+              }
+              prevRev = rev;
+            }
+            expect(frames[0]?.data.generation).toBe("1");
+            expect(frames[1]?.data.generation).toBe("1");
+            expect(frames[2]?.data.generation).toBe("2");
+            expect(frames[3]?.data.generation).toBe("2");
+          }
+
+          await client.session.stop({ sessionId });
+        } finally {
+          if (daemon.exitCode === null && daemon.signalCode === null) {
+            daemon.kill("SIGTERM");
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(() => {
+                if (daemon.exitCode === null && daemon.signalCode === null) {
+                  daemon.kill("SIGKILL");
+                }
+                resolve();
+              }, 3_000);
+              daemon.once("exit", () => {
+                clearTimeout(timer);
+                resolve();
+              });
+            });
+          }
+          await rm(workRoot, { recursive: true, force: true }).catch(() => {});
+        }
+      },
+    );
+
+    it(
+      "SDK-B02-07: exits autonomously with fatal code under real OS stdout pipe backpressure without stop or stdin EOF",
+      { timeout: 10_000 },
+      async () => {
+        const child = spawn(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `import { runKernelApp } from "@ipab/app-sdk/kernel";
+const chunk = Buffer.alloc(48_000, 0x41).toString("base64url");
+let accepted = 0;
+let rejected = 0;
+await runKernelApp({
+  async request(ctx) {
+    try {
+      for (let i = 0; i < 200; i++) {
+        accepted++;
+        await ctx.emit({ data: chunk });
+      }
+    } catch (err) {
+      rejected++;
+      process.stderr.write("b02-07-rejected:" + (err instanceof Error ? err.message : String(err)) + "\\n");
+    }
+    return { data: "" };
+  },
+  stop() {
+    process.stderr.write("b02-07-cleanup:accepted=" + accepted + ",rejected=" + rejected + "\\n");
+  },
+});`,
+          ],
+          {
+            cwd: packageRoot,
+            env: { IPAB_KERNEL_ENDPOINT: "unused" },
+            stdio: ["pipe", "pipe", "pipe"],
+          },
+        );
+
+        // Intentionally stop reading stdout to create real OS pipe backpressure,
+        // while keeping stdin open (no stop frame, no stdin EOF).
+        child.stdout.pause();
+
+        let stderr = "";
+        child.stderr.on("data", (buf: Buffer) => {
+          stderr += buf.toString("utf8");
+        });
+
+        const startAt = performance.now();
+        child.stdin.write(
+          `${JSON.stringify({
+            kind: "request",
+            id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            payload: { data: "" },
+          })}\n`,
+        );
+
+        const [code, signal] = (await Promise.race([
+          once(child, "exit"),
+          new Promise<never>((_resolve, reject) => {
+            setTimeout(() => {
+              child.kill("SIGKILL");
+              reject(
+                new Error(
+                  `Child did not autonomously exit within 5.5s; stderr=${stderr}`,
+                ),
+              );
+            }, 5_500);
+          }),
+        ])) as [number | null, NodeJS.Signals | null];
+        const elapsedMs = performance.now() - startAt;
+
+        // Resuming stdout reads after channel failure must not revive anything;
+        // draining stdout also lets the child stdio pipes close cleanly.
+        child.stdout.resume();
+        await once(child, "close");
+
+        expect(code).toBe(1);
+        expect(signal).toBeNull();
+        expect(elapsedMs).toBeGreaterThanOrEqual(900);
+        expect(elapsedMs).toBeLessThanOrEqual(5_200);
+        expect(stderr).toMatch(/b02-07-rejected:.*timed out/i);
+        const cleanups = stderr.match(/b02-07-cleanup:/g) ?? [];
+        expect(cleanups).toHaveLength(1);
       },
     );
   },

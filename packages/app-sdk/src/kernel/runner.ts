@@ -1,3 +1,4 @@
+import { createWriteStream } from "node:fs";
 import type { Readable, Writable } from "node:stream";
 import { KernelClient, type Id, type Payload } from "@ipab/kernel-client";
 import {
@@ -15,6 +16,9 @@ export const MAX_OUTSTANDING_OUTPUT_BYTES = 1_048_576;
 
 /** Bounded local shutdown watchdog (4s, within Kernel's 5s grace window). */
 export const SHUTDOWN_WATCHDOG_MS = 4_000;
+
+/** Bounded stdout write completion deadline (1s from acceptance, including queue time). */
+export const WRITE_TIMEOUT_MS = 1_000;
 
 export interface KernelAppContext {
   readonly client: KernelClient;
@@ -36,12 +40,14 @@ export interface KernelRuntime {
   readonly stdout: Writable;
   readonly stderr: Writable;
   readonly watchdogMs?: number;
+  readonly writeTimeoutMs?: number;
   readonly setExitCode?: (code: number) => void;
   readonly forceExit?: (code: number) => void;
 }
 
 interface QueuedWrite {
   readonly frame: Buffer;
+  readonly deadlineAt: number;
   readonly resolve: () => void;
   readonly reject: (error: Error) => void;
 }
@@ -66,6 +72,7 @@ function writeDiagnostic(stderr: Writable, message: string): void {
 class SerializedFrameWriter {
   readonly #stream: Writable;
   readonly #onFatal: (error: Error) => void;
+  readonly #writeTimeoutMs: number;
   readonly #queue: QueuedWrite[] = [];
   #queuedBytes = 0;
   #cancelWrite: ((reason: Error) => void) | undefined;
@@ -86,9 +93,14 @@ class SerializedFrameWriter {
     }
   };
 
-  constructor(stream: Writable, onFatal: (error: Error) => void) {
+  constructor(
+    stream: Writable,
+    onFatal: (error: Error) => void,
+    writeTimeoutMs: number = WRITE_TIMEOUT_MS,
+  ) {
     this.#stream = stream;
     this.#onFatal = onFatal;
+    this.#writeTimeoutMs = writeTimeoutMs;
     this.#stream.on("error", this.#onError);
     this.#stream.on("close", this.#onClose);
   }
@@ -108,9 +120,10 @@ class SerializedFrameWriter {
       return Promise.reject(error);
     }
 
+    const deadlineAt = performance.now() + this.#writeTimeoutMs;
     this.#queuedBytes += frame.length;
     return new Promise<void>((resolve, reject) => {
-      this.#queue.push({ frame, resolve, reject });
+      this.#queue.push({ frame, deadlineAt, resolve, reject });
       this.#pump();
     });
   }
@@ -160,11 +173,21 @@ class SerializedFrameWriter {
       return;
     }
 
+    const remainingMs = Math.max(0, next.deadlineAt - performance.now());
+    let writeTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearWriteTimer = (): void => {
+      if (writeTimer !== undefined) {
+        clearTimeout(writeTimer);
+        writeTimer = undefined;
+      }
+    };
+
     let callbackDone = false;
     let writable = false;
 
     const maybeAdvance = (): void => {
       if (callbackDone && writable && !this.#failure) {
+        clearWriteTimer();
         this.#queuedBytes -= next.frame.length;
         this.#cancelWrite = undefined;
         next.resolve();
@@ -177,10 +200,18 @@ class SerializedFrameWriter {
       maybeAdvance();
     };
     this.#cancelWrite = (reason) => {
+      clearWriteTimer();
       this.#stream.off("drain", onDrain);
       this.#cancelWrite = undefined;
       next.reject(reason);
     };
+    writeTimer = setTimeout(() => {
+      writeTimer = undefined;
+      this.#failChannel(
+        new Error(`stdout write timed out after ${this.#writeTimeoutMs}ms`),
+      );
+    }, remainingMs);
+
     try {
       writable = this.#stream.write(next.frame, (err) => {
         if (err) {
@@ -292,9 +323,13 @@ export async function runKernelAppWithRuntime(
     void runBoundedShutdown();
   };
 
-  const writer = new SerializedFrameWriter(runtime.stdout, (error) => {
-    triggerShutdown(error);
-  });
+  const writer = new SerializedFrameWriter(
+    runtime.stdout,
+    (error) => {
+      triggerShutdown(error);
+    },
+    runtime.writeTimeoutMs ?? WRITE_TIMEOUT_MS,
+  );
 
   const ctx: KernelAppContext = Object.freeze({
     client,
@@ -572,17 +607,38 @@ export async function runKernelApp(app: KernelApp): Promise<void> {
     );
   }
   activeDefaultRunner = true;
-  await runKernelAppWithRuntime(app, {
-    env: process.env,
-    argv: process.argv.slice(2),
-    stdin: process.stdin,
-    stdout: process.stdout,
-    stderr: process.stderr,
-    setExitCode: (code) => {
-      process.exitCode = code;
-    },
-    forceExit: (code) => {
-      process.exit(code);
-    },
-  });
+  // On Windows, piped process.stdout uses a non-overlapped handle whose writes
+  // block the main JS thread; fd 1 via fs.createWriteStream runs on libuv's
+  // threadpool so write deadlines and shutdown watchdogs stay responsive.
+  const useWin32AsyncStdout =
+    process.platform === "win32" && !process.stdout.isTTY;
+  const stdout: Writable = useWin32AsyncStdout
+    ? createWriteStream("", { fd: 1, autoClose: false })
+    : process.stdout;
+  const exitNow = (code: number): void => {
+    if (useWin32AsyncStdout && stdout.destroyed) {
+      // On Windows, CRT exit() flushes fd 1 and deadlocks if a libuv worker
+      // thread is blocked in WriteFile on a full stdout pipe.
+      process.kill(process.pid, "SIGKILL");
+    }
+    process.exit(code);
+  };
+  try {
+    await runKernelAppWithRuntime(app, {
+      env: process.env,
+      argv: process.argv.slice(2),
+      stdin: process.stdin,
+      stdout,
+      stderr: process.stderr,
+      setExitCode: (code) => {
+        process.exitCode = code;
+      },
+      forceExit: exitNow,
+    });
+  } catch (err) {
+    if (useWin32AsyncStdout && stdout.destroyed) {
+      exitNow(1);
+    }
+    throw err;
+  }
 }

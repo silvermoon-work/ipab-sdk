@@ -1625,7 +1625,7 @@ await runKernelAppWithRuntime(
   {
     async request(ctx) {
       await ctx.emit({ data: "c3RhbGw" }).catch(() => {
-        process.stderr.write("child-write-rejected\\n");
+        process.stderr.write("child-write-rejected:" + (performance.timeOrigin + performance.now()).toFixed(3) + "\\n");
       });
       return { data: "" };
     },
@@ -1667,10 +1667,12 @@ await runKernelAppWithRuntime(
             },
           );
           let stderr = "";
-          let stallHandled = false;
+          let stalledObservedMono = 0;
+          let stopSentMono = 0;
           let cleanupObservedMono = 0;
           let cleanupObservedEpoch = 0;
           let childCleanupEpoch = 0;
+          let writeRejectedObservedMono = 0;
           let lateStopTimer: ReturnType<typeof setTimeout> | undefined;
 
           const cleanupObserved = new Promise<void>((resolve) => {
@@ -1679,19 +1681,31 @@ await runKernelAppWithRuntime(
               const observedEpoch = performance.timeOrigin + observedMono;
               stderr += buf.toString("utf8");
 
-              if (!stallHandled && stderr.includes("child-stalled:")) {
-                stallHandled = true;
+              if (
+                stalledObservedMono === 0 &&
+                stderr.includes("child-stalled:")
+              ) {
+                stalledObservedMono = observedMono;
                 if (order === "stop-eof-first") {
+                  stopSentMono = performance.now();
                   child.stdin.write('{"kind":"stop"}\n{"kind":"stop"}\n');
                   child.stdin.end();
                 } else if (order === "near-simultaneous") {
                   lateStopTimer = setTimeout(() => {
                     if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+                      stopSentMono = performance.now();
                       child.stdin.write('{"kind":"stop"}\n');
                       child.stdin.end();
                     }
                   }, 1_000);
                 }
+              }
+
+              if (
+                writeRejectedObservedMono === 0 &&
+                stderr.includes("child-write-rejected:")
+              ) {
+                writeRejectedObservedMono = observedMono;
               }
 
               if (cleanupObservedMono === 0) {
@@ -1706,6 +1720,7 @@ await runKernelAppWithRuntime(
                         !child.stdin.destroyed &&
                         !child.stdin.writableEnded
                       ) {
+                        stopSentMono = performance.now();
                         child.stdin.write('{"kind":"stop"}\n{"kind":"stop"}\n');
                         child.stdin.end();
                       }
@@ -1737,7 +1752,6 @@ await runKernelAppWithRuntime(
           }
           await closePromise;
 
-          const elapsedMs = exitMono - cleanupObservedMono;
           const clockSkewMs = Math.abs(
             cleanupObservedEpoch - childCleanupEpoch,
           );
@@ -1748,16 +1762,64 @@ await runKernelAppWithRuntime(
             clockSkewMs,
             `${mode}/${order} cross-process alignment error <= 10ms`,
           ).toBeLessThanOrEqual(10);
+          expect(stalledObservedMono).toBeGreaterThan(0);
+          expect(stopSentMono).toBeGreaterThan(0);
+          expect(writeRejectedObservedMono).toBeGreaterThan(0);
+          expect(stderr.match(/child-cleanup-started:/g) ?? []).toHaveLength(1);
+
+          // Verify exact causal ordering and anchor the 4s budget to the FIRST trigger
+          let anchorMono: number;
+          if (order === "stop-eof-first") {
+            // Cleanup must start immediately on stop, well before the 1s write deadline
+            expect(cleanupObservedMono - stopSentMono).toBeLessThan(200);
+            expect(writeRejectedObservedMono).toBeGreaterThan(
+              cleanupObservedMono,
+            );
+            expect(
+              writeRejectedObservedMono - stalledObservedMono,
+            ).toBeGreaterThanOrEqual(950);
+            expect(
+              writeRejectedObservedMono - stalledObservedMono,
+            ).toBeLessThanOrEqual(1_150);
+            anchorMono = stopSentMono;
+          } else if (order === "timeout-first") {
+            // Write timeout (~1s from stall) and cleanup must strictly precede late stop/EOF
+            expect(
+              cleanupObservedMono - stalledObservedMono,
+            ).toBeGreaterThanOrEqual(950);
+            expect(
+              cleanupObservedMono - stalledObservedMono,
+            ).toBeLessThanOrEqual(1_150);
+            expect(stopSentMono - cleanupObservedMono).toBeGreaterThanOrEqual(
+              250,
+            );
+            expect(
+              writeRejectedObservedMono - cleanupObservedMono,
+            ).toBeLessThanOrEqual(100);
+            anchorMono = cleanupObservedMono;
+          } else {
+            // Near-simultaneous: stop and 1s write timeout compete within the same deadline window
+            expect(
+              Math.abs(stopSentMono - cleanupObservedMono),
+            ).toBeLessThanOrEqual(100);
+            expect(
+              cleanupObservedMono - stalledObservedMono,
+            ).toBeGreaterThanOrEqual(950);
+            expect(
+              cleanupObservedMono - stalledObservedMono,
+            ).toBeLessThanOrEqual(1_150);
+            anchorMono = Math.min(stopSentMono, cleanupObservedMono);
+          }
+
+          const elapsedMs = exitMono - anchorMono;
           expect(
             elapsedMs,
-            `${mode}/${order} elapsed >= 3950ms`,
+            `${mode}/${order} elapsed >= 3950ms from first trigger`,
           ).toBeGreaterThanOrEqual(3_950);
           expect(
             elapsedMs,
-            `${mode}/${order} elapsed <= 4100ms`,
+            `${mode}/${order} elapsed <= 4100ms from first trigger`,
           ).toBeLessThanOrEqual(4_100);
-          expect(stderr).toContain("child-write-rejected");
-          expect(stderr.match(/child-cleanup-started:/g) ?? []).toHaveLength(1);
         };
 
         for (const mode of ["callback-hang", "drain-hang"] as const) {

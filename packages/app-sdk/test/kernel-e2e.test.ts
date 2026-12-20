@@ -11,12 +11,15 @@ import {
   chmod,
   cp,
   mkdir,
+  mkdtemp,
   readdir,
   readFile,
+  realpath,
   rm,
   writeFile,
 } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -562,14 +565,12 @@ await runKernelApp({
     );
 
     it(
-      "SDK-B01-02: packed @ipab/app-sdk/kernel artifact typechecks against 0.3.0 ctx.client including trust.changed narrowing and negative cases",
+      "SDK-B01-02: packed @ipab/app-sdk/kernel artifact typechecks in an isolated external consumer with traceResolution and tampered-declaration negative control",
       { timeout: 30_000 },
       async () => {
-        const runId = randomUUID().slice(0, 8);
-        const workRoot = join(
-          packageRoot,
-          ".test-work",
-          `type-consumer-${runId}`,
+        // Isolated system temp dir completely outside the ipab-sdk workspace
+        const workRoot = await realpath(
+          await mkdtemp(join(tmpdir(), "ipab-sdk-b01-02-")),
         );
         const tarballPath = join(workRoot, "app-sdk.tgz");
         const consumerDir = join(workRoot, "consumer");
@@ -591,6 +592,20 @@ await runKernelApp({
         await mkdir(dirname(clientDest), { recursive: true });
 
         try {
+          await writeFile(
+            join(consumerDir, "package.json"),
+            JSON.stringify(
+              {
+                name: "isolated-b01-02-consumer",
+                private: true,
+                type: "module",
+              },
+              null,
+              2,
+            ),
+            "utf8",
+          );
+
           const req = createRequire(resolve(packageRoot, "package.json"));
           const pnpmExec = process.env.npm_execpath;
           const packResult =
@@ -748,6 +763,7 @@ export function boot(): Promise<void> {
             [
               tscBin,
               "--noEmit",
+              "--traceResolution",
               "--project",
               join(consumerDir, "tsconfig.json"),
             ],
@@ -757,6 +773,21 @@ export function boot(): Promise<void> {
             positiveCheck.status,
             positiveCheck.stderr || positiveCheck.stdout,
           ).toBe(0);
+
+          // Verify --traceResolution resolved @ipab/app-sdk/kernel and @ipab/kernel-client
+          // strictly inside the extracted temp consumer directory, never the workspace dist/
+          const norm = (p: string) => p.replaceAll("\\", "/").toLowerCase();
+          const trace = norm(positiveCheck.stdout);
+          const expectedSdkDts = norm(
+            join(sdkDest, "dist", "kernel", "index.d.ts"),
+          );
+          const expectedClientDts = norm(
+            join(clientDest, "dist", "index.d.ts"),
+          );
+          const workspaceRootNorm = norm(packageRoot);
+          expect(trace).toContain(expectedSdkDts);
+          expect(trace).toContain(expectedClientDts);
+          expect(trace).not.toContain(workspaceRootNorm);
 
           // Standalone negative file must fail typecheck (proving ev.data is not any)
           await writeFile(
@@ -811,6 +842,30 @@ export async function bad(ctx: KernelAppContext): Promise<void> {
           expect(negativeCheck.stdout + negativeCheck.stderr).toMatch(
             /deviceId/,
           );
+
+          // Falsifiability control: tamper with extracted tarball declaration and verify consumer.ts fails
+          const runnerDtsPath = join(sdkDest, "dist", "kernel", "runner.d.ts");
+          const originalRunnerDts = await readFile(runnerDtsPath, "utf8");
+          expect(originalRunnerDts).toContain("readonly client: KernelClient;");
+          await writeFile(
+            runnerDtsPath,
+            originalRunnerDts.replace(
+              "readonly client: KernelClient;",
+              "readonly client: never;",
+            ),
+            "utf8",
+          );
+          const tamperedCheck = spawnSync(
+            process.execPath,
+            [
+              tscBin,
+              "--noEmit",
+              "--project",
+              join(consumerDir, "tsconfig.json"),
+            ],
+            { cwd: consumerDir, encoding: "utf8" },
+          );
+          expect(tamperedCheck.status).not.toBe(0);
         } finally {
           await rm(workRoot, { recursive: true, force: true }).catch(() => {});
         }
@@ -887,19 +942,36 @@ const unb64 = (s) => Buffer.from(s, "base64url").toString("utf8");
 
 const wildcardEvents = [];
 const topicFilteredEvents = [];
+const wildcardCheckpoints = [];
+const topicFilteredCheckpoints = [];
+const wildcardHeadChanges = [];
 const subErrors = [];
 const subAbort = new AbortController();
 
-function startSub(target, options) {
-  return (async () => {
+function startSub(targetEvents, targetCheckpoints, targetHeads, options) {
+  let resolveInitialCheckpoint;
+  const initialCheckpoint = new Promise((resolve) => {
+    resolveInitialCheckpoint = resolve;
+  });
+  let sawInitialCheckpoint = false;
+
+  void (async () => {
     try {
       for await (const ev of options.client.subscribeEvents(options.params)) {
-        if (ev.event === "trust.changed") {
-          target.push({
+        if (ev.event === "events.checkpoint") {
+          targetCheckpoints.push(ev.id);
+          if (!sawInitialCheckpoint) {
+            sawInitialCheckpoint = true;
+            resolveInitialCheckpoint(ev.id);
+          }
+        } else if (ev.event === "trust.changed") {
+          targetEvents.push({
             id: ev.id,
             keys: Object.keys(ev.data).sort(),
             data: ev.data,
           });
+        } else if (ev.event === "content.headChanged" && targetHeads) {
+          targetHeads.push({ id: ev.id, headCid: ev.data.headCid });
         }
       }
     } catch (err) {
@@ -908,31 +980,51 @@ function startSub(target, options) {
       }
     }
   })();
+
+  return initialCheckpoint;
 }
 
 await runKernelApp({
   async request(ctx, payload) {
     const req = JSON.parse(unb64(payload.data));
     if (req.cmd === "start-subs") {
-      startSub(wildcardEvents, {
-        client: ctx.client,
-        params: {
-          topics: ["*"],
-          sessions: ["*"],
-          lastEventId: req.cursor,
-          signal: subAbort.signal,
+      const wildcardInitialCheckpoint = await startSub(
+        wildcardEvents,
+        wildcardCheckpoints,
+        wildcardHeadChanges,
+        {
+          client: ctx.client,
+          params: {
+            topics: ["*"],
+            sessions: ["*"],
+            lastEventId: req.cursor,
+            signal: subAbort.signal,
+          },
         },
-      });
-      startSub(topicFilteredEvents, {
-        client: ctx.client,
-        params: {
-          topics: ["trust.changed"],
-          sessions: [req.sessionId],
-          lastEventId: req.cursor,
-          signal: subAbort.signal,
+      );
+      const topicFilteredInitialCheckpoint = await startSub(
+        topicFilteredEvents,
+        topicFilteredCheckpoints,
+        null,
+        {
+          client: ctx.client,
+          params: {
+            topics: ["trust.changed"],
+            sessions: [req.sessionId],
+            lastEventId: req.cursor,
+            signal: subAbort.signal,
+          },
         },
-      });
-      return { data: b64(JSON.stringify({ started: true })) };
+      );
+      return {
+        data: b64(
+          JSON.stringify({
+            started: true,
+            wildcardInitialCheckpoint,
+            topicFilteredInitialCheckpoint,
+          }),
+        ),
+      };
     }
     if (req.cmd === "snapshot") {
       return {
@@ -940,6 +1032,9 @@ await runKernelApp({
           JSON.stringify({
             wildcardEvents,
             topicFilteredEvents,
+            wildcardCheckpoints,
+            topicFilteredCheckpoints,
+            wildcardHeadChanges,
             subErrors,
           }),
         ),
@@ -1046,14 +1141,22 @@ await runKernelApp({
           const started = await client.session.start({ appCid, argv: [] });
           const { sessionId } = started.process;
 
-          // Capture baseline cursor and revision BEFORE mutations
+          // Capture baseline cursor and trust revision BEFORE mutations
           const baseline = await client.kernel.inspect();
+          const initialEvidence = await client.trust.list({
+            appCid: targetCid,
+            deviceId: null,
+            after: null,
+            limit: 1,
+          });
+          const baselineRev = BigInt(initialEvidence.revision);
           const initialEval = await client.trust.evaluate({
             appCid: targetCid,
             deviceId: hostInfo.deviceId,
           });
 
-          await client.session.request({
+          // Wait until BOTH subscriptions receive their initial events.checkpoint BEFORE any mutation
+          const startResp = await client.session.request({
             sessionId,
             payload: {
               data: b64(
@@ -1066,6 +1169,14 @@ await runKernelApp({
             },
             timeoutMilliseconds: 10_000,
           });
+          const startInfo = JSON.parse(unb64(startResp.data)) as {
+            started: boolean;
+            wildcardInitialCheckpoint: string;
+            topicFilteredInitialCheckpoint: string;
+          };
+          expect(startInfo.started).toBe(true);
+          expect(startInfo.wildcardInitialCheckpoint).toMatch(/\S+/);
+          expect(startInfo.topicFilteredInitialCheckpoint).toMatch(/\S+/);
 
           // Mutation 1: fresh approve of targetCid -> +1 frame
           const approve1Jws = signCompactJws(
@@ -1126,7 +1237,7 @@ await runKernelApp({
           // Control C: idempotent re-install of generation 2 roster -> 0 frames
           await client.trust.install({ roster: roster2Jws });
 
-          // Mutation 4 (Fence): fresh approve of targetCid counter 3 -> +1 frame
+          // Mutation 4 (Trust business fence): fresh approve of targetCid counter 3 -> +1 frame
           const fenceJws = signCompactJws(hotDevice, "ipab-decision-v1+jws", {
             root: coldRoot.keyId,
             epoch: initialEval.epoch,
@@ -1139,7 +1250,24 @@ await runKernelApp({
           const m4 = await client.trust.apply({ decision: fenceJws });
           expect(m4.changed).toBe(true);
 
-          // Poll app snapshot until both subscriptions receive all 4 raw frames
+          // Trailing content.headChanged fence to close the counting window on wildcard stream
+          const fenceFile = await client.uploadFile(
+            Buffer.from("sse-window-fence", "utf8"),
+          );
+          const fenceCommit = await client.content.commit({
+            expectedHead: commit.headCid,
+            changes: [
+              {
+                kind: "bind",
+                path: "/trust-sse-fence.txt",
+                cid: fenceFile.cid,
+                expect: { kind: "absent" },
+              },
+            ],
+          });
+
+          // Poll app snapshot until BOTH subscriptions reach the trust fence revision
+          // and wildcard observes the trailing content.headChanged fence
           interface ObservedTrustFrame {
             id: string;
             keys: string[];
@@ -1148,12 +1276,19 @@ await runKernelApp({
           interface SnapshotResult {
             wildcardEvents: ObservedTrustFrame[];
             topicFilteredEvents: ObservedTrustFrame[];
+            wildcardCheckpoints: string[];
+            topicFilteredCheckpoints: string[];
+            wildcardHeadChanges: Array<{ id: string; headCid: string }>;
             subErrors: string[];
           }
 
+          const expectedFinalRev = String(baselineRev + 4n);
           let snap: SnapshotResult = {
             wildcardEvents: [],
             topicFilteredEvents: [],
+            wildcardCheckpoints: [],
+            topicFilteredCheckpoints: [],
+            wildcardHeadChanges: [],
             subErrors: [],
           };
           const deadline = Date.now() + 8_000;
@@ -1164,10 +1299,15 @@ await runKernelApp({
               timeoutMilliseconds: 5_000,
             });
             snap = JSON.parse(unb64(resp.data)) as SnapshotResult;
+            const wildcardSawHeadFence = snap.wildcardHeadChanges.some(
+              (h) => h.headCid === fenceCommit.headCid,
+            );
+            const topicSawTrustFence = snap.topicFilteredEvents.some(
+              (e) => e.data.revision === expectedFinalRev,
+            );
             if (
               snap.subErrors.length > 0 ||
-              (snap.wildcardEvents.length >= 4 &&
-                snap.topicFilteredEvents.length >= 4)
+              (wildcardSawHeadFence && topicSawTrustFence)
             ) {
               break;
             }
@@ -1175,30 +1315,59 @@ await runKernelApp({
           }
 
           expect(snap.subErrors).toEqual([]);
+          expect(snap.wildcardCheckpoints.length).toBeGreaterThanOrEqual(1);
+          expect(snap.topicFilteredCheckpoints.length).toBeGreaterThanOrEqual(
+            1,
+          );
+          expect(
+            snap.wildcardHeadChanges.some(
+              (h) => h.headCid === fenceCommit.headCid,
+            ),
+          ).toBe(true);
           expect(snap.wildcardEvents).toHaveLength(4);
           expect(snap.topicFilteredEvents).toHaveLength(4);
 
+          // Raw event IDs across * and trust.changed (with sessions filter) must match identically
+          const wildcardIds = snap.wildcardEvents.map((e) => e.id);
+          const filteredIds = snap.topicFilteredEvents.map((e) => e.id);
+          expect(wildcardIds).toEqual(filteredIds);
+          expect(new Set(wildcardIds).size).toBe(4);
+
           const u64Pattern = /^(0|[1-9][0-9]*)$/;
+          const expectedPayloads = [
+            {
+              revision: String(baselineRev + 1n),
+              epoch: "1",
+              generation: "1",
+            },
+            {
+              revision: String(baselineRev + 2n),
+              epoch: "1",
+              generation: "1",
+            },
+            {
+              revision: String(baselineRev + 3n),
+              epoch: "1",
+              generation: "2",
+            },
+            {
+              revision: String(baselineRev + 4n),
+              epoch: "1",
+              generation: "2",
+            },
+          ];
           for (const frames of [
             snap.wildcardEvents,
             snap.topicFilteredEvents,
           ]) {
-            let prevRev: bigint | null = null;
-            for (const frame of frames) {
-              expect(frame.keys).toEqual(["epoch", "generation", "revision"]);
-              expect(frame.data.revision).toMatch(u64Pattern);
-              expect(frame.data.epoch).toMatch(u64Pattern);
-              expect(frame.data.generation).toMatch(u64Pattern);
-              const rev = BigInt(frame.data.revision);
-              if (prevRev !== null) {
-                expect(rev).toBe(prevRev + 1n);
-              }
-              prevRev = rev;
+            for (let i = 0; i < expectedPayloads.length; i++) {
+              const frame = frames[i];
+              expect(frame?.keys).toEqual(["epoch", "generation", "revision"]);
+              expect(frame?.data.revision).toMatch(u64Pattern);
+              expect(frame?.data.epoch).toMatch(u64Pattern);
+              expect(frame?.data.generation).toMatch(u64Pattern);
+              expect(frame?.data).toEqual(expectedPayloads[i]);
             }
-            expect(frames[0]?.data.generation).toBe("1");
-            expect(frames[1]?.data.generation).toBe("1");
-            expect(frames[2]?.data.generation).toBe("2");
-            expect(frames[3]?.data.generation).toBe("2");
           }
 
           await client.session.stop({ sessionId });
@@ -1224,88 +1393,181 @@ await runKernelApp({
     );
 
     it(
-      "SDK-B02-07: exits autonomously with fatal code under real OS stdout pipe backpressure without stop or stdin EOF",
+      "SDK-B02-07: exits autonomously under real OS stdout pipe backpressure with full inventory and raw byte verification",
       { timeout: 10_000 },
       async () => {
-        const child = spawn(
-          process.execPath,
-          [
-            "--input-type=module",
-            "-e",
-            `import { runKernelApp } from "@ipab/app-sdk/kernel";
+        const runId = randomUUID().slice(0, 8);
+        const workRoot = join(packageRoot, ".test-work", `b02-07-${runId}`);
+        await mkdir(workRoot, { recursive: true });
+        const obsPath = join(workRoot, "obs.jsonl");
+        const postFailureMarker = b64("post-failure-must-not-appear");
+        const responseMarker = b64("response-must-not-appear");
+
+        try {
+          const child = spawn(
+            process.execPath,
+            [
+              "--input-type=module",
+              "-e",
+              `import { appendFileSync } from "node:fs";
+import { runKernelApp } from "@ipab/app-sdk/kernel";
+const obsPath = process.env.OBS_PATH;
+const log = (entry) => appendFileSync(obsPath, JSON.stringify({ ...entry, at: performance.now() }) + "\\n", "utf8");
 const chunk = Buffer.alloc(48_000, 0x41).toString("base64url");
-let accepted = 0;
-let rejected = 0;
 await runKernelApp({
   async request(ctx) {
-    try {
-      for (let i = 0; i < 200; i++) {
-        accepted++;
+    for (let seq = 0; seq < 200; seq++) {
+      log({ type: "accepted", seq });
+      try {
         await ctx.emit({ data: chunk });
+        log({ type: "fulfilled", seq });
+      } catch (err) {
+        log({ type: "rejected", seq, message: err instanceof Error ? err.message : String(err) });
+        break;
       }
-    } catch (err) {
-      rejected++;
-      process.stderr.write("b02-07-rejected:" + (err instanceof Error ? err.message : String(err)) + "\\n");
     }
-    return { data: "" };
+    try {
+      await ctx.emit({ data: process.env.POST_FAILURE_MARKER });
+    } catch (err) {
+      log({ type: "post-failure-rejected", message: err instanceof Error ? err.message : String(err) });
+    }
+    return { data: process.env.RESPONSE_MARKER };
   },
-  stop() {
-    process.stderr.write("b02-07-cleanup:accepted=" + accepted + ",rejected=" + rejected + "\\n");
+  async stop() {
+    log({ type: "cleanup-start" });
+    process.stderr.write("b02-07-cleanup-started\\n");
+    await new Promise((r) => setTimeout(r, 150));
+    log({ type: "cleanup-end" });
   },
 });`,
-          ],
-          {
-            cwd: packageRoot,
-            env: { IPAB_KERNEL_ENDPOINT: "unused" },
-            stdio: ["pipe", "pipe", "pipe"],
-          },
-        );
+            ],
+            {
+              cwd: packageRoot,
+              env: {
+                IPAB_KERNEL_ENDPOINT: "unused",
+                OBS_PATH: obsPath,
+                POST_FAILURE_MARKER: postFailureMarker,
+                RESPONSE_MARKER: responseMarker,
+              },
+              stdio: ["pipe", "pipe", "pipe"],
+            },
+          );
 
-        // Intentionally stop reading stdout to create real OS pipe backpressure,
-        // while keeping stdin open (no stop frame, no stdin EOF).
-        child.stdout.pause();
+          // Pause stdout initially to trigger real OS pipe backpressure, keeping stdin open (no stop/EOF).
+          child.stdout.pause();
+          const stdoutChunks: Buffer[] = [];
+          let stdoutResumed = false;
 
-        let stderr = "";
-        child.stderr.on("data", (buf: Buffer) => {
-          stderr += buf.toString("utf8");
-        });
+          let stderr = "";
+          child.stderr.on("data", (buf: Buffer) => {
+            stderr += buf.toString("utf8");
+            // Resume reading stdout DURING cleanup to capture all actual output bytes
+            // and verify resuming stdout does not revive the failed channel.
+            if (!stdoutResumed && stderr.includes("b02-07-cleanup-started")) {
+              stdoutResumed = true;
+              child.stdout.on("data", (chunk: Buffer) => {
+                stdoutChunks.push(Buffer.from(chunk));
+              });
+              child.stdout.resume();
+            }
+          });
 
-        const startAt = performance.now();
-        child.stdin.write(
-          `${JSON.stringify({
-            kind: "request",
-            id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
-            payload: { data: "" },
-          })}\n`,
-        );
+          const startAt = performance.now();
+          child.stdin.write(
+            `${JSON.stringify({
+              kind: "request",
+              id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+              payload: { data: "" },
+            })}\n`,
+          );
 
-        const [code, signal] = (await Promise.race([
-          once(child, "exit"),
-          new Promise<never>((_resolve, reject) => {
-            setTimeout(() => {
-              child.kill("SIGKILL");
-              reject(
-                new Error(
-                  `Child did not autonomously exit within 5.5s; stderr=${stderr}`,
-                ),
-              );
-            }, 5_500);
-          }),
-        ])) as [number | null, NodeJS.Signals | null];
-        const elapsedMs = performance.now() - startAt;
+          const closePromise = once(child, "close");
+          const [code, signal] = (await Promise.race([
+            once(child, "exit"),
+            new Promise<never>((_resolve, reject) => {
+              setTimeout(() => {
+                child.kill("SIGKILL");
+                reject(
+                  new Error(
+                    `Child did not autonomously exit within 5.5s; stderr=${stderr}`,
+                  ),
+                );
+              }, 5_500);
+            }),
+          ])) as [number | null, NodeJS.Signals | null];
+          const elapsedMs = performance.now() - startAt;
 
-        // Resuming stdout reads after channel failure must not revive anything;
-        // draining stdout also lets the child stdio pipes close cleanly.
-        child.stdout.resume();
-        await once(child, "close");
+          expect(stdoutResumed).toBe(true);
+          await closePromise;
 
-        expect(code).toBe(1);
-        expect(signal).toBeNull();
-        expect(elapsedMs).toBeGreaterThanOrEqual(900);
-        expect(elapsedMs).toBeLessThanOrEqual(5_200);
-        expect(stderr).toMatch(/b02-07-rejected:.*timed out/i);
-        const cleanups = stderr.match(/b02-07-cleanup:/g) ?? [];
-        expect(cleanups).toHaveLength(1);
+          expect(code).toBe(1);
+          expect(signal).toBeNull();
+          expect(elapsedMs).toBeGreaterThanOrEqual(900);
+          expect(elapsedMs).toBeLessThanOrEqual(5_200);
+
+          // Parse and reconcile independent structured observation inventory
+          interface ObsEntry {
+            type: string;
+            seq?: number;
+            message?: string;
+            at: number;
+          }
+          const obsRaw = await readFile(obsPath, "utf8");
+          const entries = obsRaw
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line) as ObsEntry);
+
+          const accepted = entries.filter((e) => e.type === "accepted");
+          const fulfilled = entries.filter((e) => e.type === "fulfilled");
+          const rejected = entries.filter((e) => e.type === "rejected");
+          const postFailure = entries.filter(
+            (e) => e.type === "post-failure-rejected",
+          );
+          const cleanupStarts = entries.filter(
+            (e) => e.type === "cleanup-start",
+          );
+          const cleanupEnds = entries.filter((e) => e.type === "cleanup-end");
+
+          expect(accepted.length).toBeGreaterThanOrEqual(1);
+          expect(rejected.length).toBeGreaterThanOrEqual(1);
+          expect(fulfilled.length + rejected.length).toBe(accepted.length);
+          const settledSeqs = new Set([
+            ...fulfilled.map((e) => e.seq),
+            ...rejected.map((e) => e.seq),
+          ]);
+          expect(settledSeqs.size).toBe(accepted.length);
+          for (const r of rejected) {
+            expect(r.message).toMatch(/timed out/i);
+          }
+          expect(postFailure).toHaveLength(1);
+          expect(cleanupStarts).toHaveLength(1);
+          expect(cleanupEnds).toHaveLength(1);
+          // Every rejected write must settle within 100ms of failure, before cleanup finishes
+          const cleanupStartAt = cleanupStarts[0]!.at;
+          const cleanupEndAt = cleanupEnds[0]!.at;
+          for (const r of rejected) {
+            expect(r.at - cleanupStartAt).toBeLessThanOrEqual(100);
+            expect(r.at).toBeLessThan(cleanupEndAt);
+          }
+
+          // Inspect actual stdout bytes captured when reading resumed during cleanup
+          const rawStdout = Buffer.concat(stdoutChunks).toString("utf8");
+          expect(rawStdout.length).toBeGreaterThan(0);
+          expect(rawStdout).not.toContain(postFailureMarker);
+          expect(rawStdout).not.toContain(responseMarker);
+
+          // Every complete newline-terminated frame must be a valid message frame
+          const completeLines = rawStdout.split("\n").slice(0, -1);
+          expect(completeLines.length).toBeGreaterThanOrEqual(fulfilled.length);
+          expect(completeLines.length).toBeLessThanOrEqual(accepted.length);
+          for (const line of completeLines) {
+            const parsed = JSON.parse(line) as { kind?: string };
+            expect(parsed.kind).toBe("message");
+          }
+        } finally {
+          await rm(workRoot, { recursive: true, force: true }).catch(() => {});
+        }
       },
     );
   },

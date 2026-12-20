@@ -1,5 +1,5 @@
 import { PassThrough, Writable } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Payload } from "@ipab/kernel-client";
 import { runKernelApp, type KernelApp } from "../src/kernel/index.js";
 import {
@@ -901,6 +901,8 @@ class StallableWritable extends Writable {
   #suppressDrain = false;
   #lateCallback: ((err?: Error | null) => void) | null = null;
   #stalledWriteCount = 0;
+  #lastStalledFullLength = 0;
+  #stallWaiters: Array<() => void> = [];
 
   constructor(mode: StallMode, passFirstN = 0) {
     super({ highWaterMark: 1 });
@@ -908,8 +910,25 @@ class StallableWritable extends Writable {
     this.#passFirstN = passFirstN;
   }
 
+  get writeCallCount(): number {
+    return this.#writeCount;
+  }
+
   get stalledWriteCount(): number {
     return this.#stalledWriteCount;
+  }
+
+  get lastStalledFullLength(): number {
+    return this.#lastStalledFullLength;
+  }
+
+  waitForStall(): Promise<void> {
+    if (this.#stalledWriteCount > 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.#stallWaiters.push(resolve);
+    });
   }
 
   override _write(
@@ -918,12 +937,19 @@ class StallableWritable extends Writable {
     callback: (error?: Error | null) => void,
   ): void {
     this.#writeCount++;
-    this.chunks.push(Buffer.from(chunk));
     if (this.#writeCount <= this.#passFirstN) {
+      this.chunks.push(Buffer.from(chunk));
       callback();
       return;
     }
+    // Retain only a strictly partial frame prefix (no trailing LF) on stalled writes.
+    this.#lastStalledFullLength = chunk.length;
+    const prefixLen = Math.max(1, Math.min(12, chunk.length - 1));
+    this.chunks.push(Buffer.from(chunk.subarray(0, prefixLen)));
     this.#stalledWriteCount++;
+    for (const wake of this.#stallWaiters.splice(0)) {
+      wake();
+    }
     if (this.#mode === "callback-hang") {
       this.#lateCallback = callback;
       return;
@@ -1217,8 +1243,15 @@ describe(
           "rejected",
         ]);
         expect(lateEmitRejected).toBe(true);
-        // Zero bytes appended after the stalled frame
+        // Strictly partial frame prefix (shorter than full frame and no trailing LF)
+        expect(snapshotAfterFault.length).toBeGreaterThan(0);
+        expect(snapshotAfterFault.length).toBeLessThan(
+          stdout.lastStalledFullLength,
+        );
+        expect(snapshotAfterFault.toString("utf8").endsWith("\n")).toBe(false);
+        // Zero bytes appended after the stalled partial prefix
         expect(stdout.rawBytes()).toEqual(snapshotAfterFault);
+        expect(stdout.writeCallCount).toBe(1);
         const text = stdout.rawBytes().toString("utf8");
         expect(text).not.toContain(b64("queued-must-not-append"));
         expect(text).not.toContain(b64("after-late-completion"));
@@ -1227,12 +1260,177 @@ describe(
     );
 
     it.each<StallMode>(["callback-hang", "drain-hang"])(
-      "SDK-B02-05: shares one non-refreshable shutdown budget across stop-before-timeout, timeout-before-stop, and simultaneous race (%s)",
-      { timeout: 15_000 },
+      "B-02-1 regression: rejects expired in-flight and queued writes when late completion arrives before timer fires (%s)",
+      { timeout: 5_000 },
+      async (mode) => {
+        let nowMs = 1_000;
+        const nowSpy = vi
+          .spyOn(performance, "now")
+          .mockImplementation(() => nowMs);
+        try {
+          const stdout = new StallableWritable(mode);
+          const h = makeHarness({
+            stdout,
+            watchdogMs: 400,
+            writeTimeoutMs: 1_000,
+          });
+          let results: PromiseSettledResult<void>[] = [];
+
+          const app: KernelApp = {
+            async request(ctx) {
+              results = await Promise.allSettled([
+                ctx.emit({ data: b64("first-expired-before-timer") }),
+                ctx.emit({ data: b64("second-must-not-start") }),
+              ]);
+              return { data: b64("never-sent") };
+            },
+          };
+
+          const done = runKernelAppWithRuntime(app, h.runtime);
+          writeFrame(h.stdin, {
+            kind: "request",
+            id: ID_A,
+            payload: { data: "" },
+          });
+
+          await stdout.waitForStall();
+          // Let drain-hang microtask complete its write callback first
+          await new Promise((r) => setTimeout(r, 10));
+          // Advance monotonic clock past deadlineAt (2000ms) while the real 1s timer has NOT fired yet
+          nowMs = 2_050;
+          stdout.deliverLateCompletion();
+
+          await expect(done).rejects.toThrow(/stdout write timed out/i);
+          expect(results.map((r) => r.status)).toEqual([
+            "rejected",
+            "rejected",
+          ]);
+          expect(stdout.writeCallCount).toBe(1);
+          expect(h.getExitCode()).toBe(1);
+        } finally {
+          nowSpy.mockRestore();
+        }
+      },
+    );
+
+    it(
+      "B-02-1 regression: fails closed before calling stream.write when a queued write has already passed its absolute deadline",
+      { timeout: 5_000 },
+      async () => {
+        const nowMs = 5_000;
+        const nowSpy = vi
+          .spyOn(performance, "now")
+          .mockImplementation(() => nowMs);
+        try {
+          const callbacks: Array<(err?: Error | null) => void> = [];
+          let writeCalls = 0;
+          const stdout = new Writable({
+            highWaterMark: 1024 * 1024,
+            write(_chunk, _enc, cb) {
+              writeCalls++;
+              callbacks.push(cb);
+            },
+          });
+          const h = makeHarness({
+            stdout,
+            watchdogMs: 400,
+            writeTimeoutMs: 1_000,
+          });
+          let results: PromiseSettledResult<void>[] = [];
+
+          const app: KernelApp = {
+            async request(ctx) {
+              // Both writes accepted at t=5000 -> deadlineAt=6000
+              results = await Promise.allSettled([
+                ctx.emit({ data: b64("first-just-in-time") }),
+                ctx.emit({ data: b64("second-expired-in-queue") }),
+              ]);
+              return { data: b64("never-sent") };
+            },
+          };
+
+          const done = runKernelAppWithRuntime(app, h.runtime);
+          writeFrame(h.stdin, {
+            kind: "request",
+            id: ID_A,
+            payload: { data: "" },
+          });
+
+          await new Promise((r) => setTimeout(r, 15));
+          expect(writeCalls).toBe(1);
+          // First write completes at t=5999 (valid), then clock advances to 6001 before second write starts
+          let calls = 0;
+          nowSpy.mockImplementation(() => {
+            calls++;
+            // First check (in first write callback/maybeAdvance) is still < 6000; next check (second write dequeue) is >= 6000
+            return calls <= 2 ? 5_999 : 6_001;
+          });
+          callbacks[0]?.();
+
+          await expect(done).rejects.toThrow(/stdout write timed out/i);
+          expect(results.map((r) => r.status)).toEqual([
+            "fulfilled",
+            "rejected",
+          ]);
+          // Second write must NEVER have called stream.write
+          expect(writeCalls).toBe(1);
+          expect(h.getExitCode()).toBe(1);
+        } finally {
+          nowSpy.mockRestore();
+        }
+      },
+    );
+
+    it.each<StallMode>(["callback-hang", "drain-hang"])(
+      "B-02-2: rejects existing flush() waiters on write timeout without waiting for the 4s shutdown watchdog (%s)",
+      { timeout: 6_000 },
+      async (mode) => {
+        const stdout = new StallableWritable(mode);
+        // Official 4s shutdown watchdog — if flush() waiter were not rejected by write timeout, this would take 4s!
+        const h = makeHarness({ stdout, watchdogMs: SHUTDOWN_WATCHDOG_MS });
+        let acceptedAt = 0;
+        let stopCalls = 0;
+
+        const app: KernelApp = {
+          request(ctx) {
+            acceptedAt = performance.now();
+            void ctx.emit({ data: b64("stalled-before-stop") }).catch(() => {});
+            // Return immediately so activeTasks finishes and cleanup() enters await writer.flush()
+            return { data: b64("resp-queued") };
+          },
+          stop() {
+            stopCalls++;
+          },
+        };
+
+        const done = runKernelAppWithRuntime(app, h.runtime);
+        writeFrame(h.stdin, {
+          kind: "request",
+          id: ID_A,
+          payload: { data: "" },
+        });
+        await stdout.waitForStall();
+        // Trigger clean stop while the write is stalled -> cleanup() blocks on writer.flush()
+        writeFrame(h.stdin, { kind: "stop" });
+
+        await expect(done).rejects.toThrow(/stdout write timed out/i);
+        const elapsedMs = performance.now() - acceptedAt;
+        expect(stopCalls).toBe(1);
+        // Must settle near 1s write deadline (not 4s watchdog!)
+        expect(elapsedMs).toBeGreaterThanOrEqual(950);
+        expect(elapsedMs).toBeLessThanOrEqual(1_250);
+        expect(h.getExitCode()).toBe(1);
+        expect(h.getForceExitCode()).toBeUndefined();
+      },
+    );
+
+    it.each<StallMode>(["callback-hang", "drain-hang"])(
+      "SDK-B02-05: shares one non-refreshable shutdown budget across stop-before-timeout, EOF-before-timeout, timeout-before-stop, and simultaneous race (%s)",
+      { timeout: 20_000 },
       async (mode) => {
         expect(SHUTDOWN_WATCHDOG_MS).toBe(4_000);
 
-        // Order 1: stop BEFORE write timeout (stop starts budget; write timeout must NOT refresh it)
+        // Order 1: stop BEFORE write timeout (deterministic barrier on stall; write timeout must NOT refresh budget)
         {
           const stdout = new StallableWritable(mode);
           const watchdogMs = 1_500;
@@ -1259,7 +1457,7 @@ describe(
             id: ID_A,
             payload: { data: "" },
           });
-          await new Promise((r) => setTimeout(r, 200));
+          await stdout.waitForStall();
           const stopSentAt = performance.now();
           writeFrame(h.stdin, { kind: "stop" });
           writeFrame(h.stdin, { kind: "stop" });
@@ -1269,9 +1467,49 @@ describe(
           const exitElapsed = performance.now() - stopSentAt;
           expect(stopCalls).toBe(1);
           expect(writeRejected).toBe(true);
-          // Must expire near stopSentAt + 1500ms, NOT writeTimeout (800ms later) + 1500ms (2300ms)
           expect(exitElapsed).toBeGreaterThanOrEqual(watchdogMs - 50);
-          expect(exitElapsed).toBeLessThanOrEqual(watchdogMs + 250);
+          expect(exitElapsed).toBeLessThanOrEqual(watchdogMs + 100);
+          expect(h.getExitCode()).toBe(1);
+          expect(h.getForceExitCode()).toBe(1);
+        }
+
+        // Order 1b: stdin EOF BEFORE write timeout (EOF starts budget; write timeout must NOT refresh it)
+        {
+          const stdout = new StallableWritable(mode);
+          const watchdogMs = 1_400;
+          const h = makeHarness({ stdout, watchdogMs });
+          let stopCalls = 0;
+          let writeRejected = false;
+
+          const app: KernelApp = {
+            async request(ctx) {
+              await ctx.emit({ data: b64("stalled-eof") }).catch(() => {
+                writeRejected = true;
+              });
+              return { data: b64("unused") };
+            },
+            stop() {
+              stopCalls++;
+              return new Promise<void>(() => {});
+            },
+          };
+
+          const done = runKernelAppWithRuntime(app, h.runtime);
+          writeFrame(h.stdin, {
+            kind: "request",
+            id: ID_A,
+            payload: { data: "" },
+          });
+          await stdout.waitForStall();
+          const eofSentAt = performance.now();
+          h.stdin.end();
+
+          await expect(done).rejects.toThrow(/timed out|write/i);
+          const exitElapsed = performance.now() - eofSentAt;
+          expect(stopCalls).toBe(1);
+          expect(writeRejected).toBe(true);
+          expect(exitElapsed).toBeGreaterThanOrEqual(watchdogMs - 50);
+          expect(exitElapsed).toBeLessThanOrEqual(watchdogMs + 100);
           expect(h.getExitCode()).toBe(1);
           expect(h.getForceExitCode()).toBe(1);
         }
@@ -1295,6 +1533,12 @@ describe(
             stop() {
               stopCalls++;
               failureAt = performance.now();
+              // Deterministically inject late stop + repeated stop + EOF after failure started shutdown
+              setTimeout(() => {
+                writeFrame(h.stdin, { kind: "stop" });
+                writeFrame(h.stdin, { kind: "stop" });
+                h.stdin.end();
+              }, 200);
               return new Promise<void>(() => {});
             },
           };
@@ -1305,25 +1549,18 @@ describe(
             id: ID_A,
             payload: { data: "" },
           });
-          // Send stop + repeated stop + EOF 250ms AFTER write timeout starts shutdown
-          setTimeout(() => {
-            writeFrame(h.stdin, { kind: "stop" });
-            writeFrame(h.stdin, { kind: "stop" });
-            h.stdin.end();
-          }, 1_250);
 
           await expect(done).rejects.toThrow(/timed out|write/i);
           const exitElapsed = performance.now() - failureAt;
           expect(stopCalls).toBe(1);
           expect(writeRejected).toBe(true);
-          // Must expire near failureAt + 600ms, NOT refreshed by stop at +250ms (which would be 850ms)
           expect(exitElapsed).toBeGreaterThanOrEqual(watchdogMs - 50);
-          expect(exitElapsed).toBeLessThanOrEqual(watchdogMs + 180);
+          expect(exitElapsed).toBeLessThanOrEqual(watchdogMs + 100);
           expect(h.getExitCode()).toBe(1);
           expect(h.getForceExitCode()).toBe(1);
         }
 
-        // Order 3: stop and write timeout compete near the same deadline
+        // Order 3: stop and write timeout compete at the same deadline
         {
           const stdout = new StallableWritable(mode);
           const watchdogMs = 500;
@@ -1352,6 +1589,7 @@ describe(
             id: ID_A,
             payload: { data: "" },
           });
+          await stdout.waitForStall();
           setTimeout(() => {
             writeFrame(h.stdin, { kind: "stop" });
           }, 1_000);
@@ -1361,15 +1599,104 @@ describe(
           expect(stopCalls).toBe(1);
           expect(writeRejected).toBe(true);
           expect(exitElapsed).toBeGreaterThanOrEqual(watchdogMs - 50);
-          expect(exitElapsed).toBeLessThanOrEqual(watchdogMs + 200);
+          expect(exitElapsed).toBeLessThanOrEqual(watchdogMs + 100);
           expect(h.getExitCode()).toBe(1);
         }
       },
     );
 
     it(
-      "SDK-B02-06: allows healthy bounded backpressure (<1s) and idle longer than watchdog/write deadlines without false kill",
-      { timeout: 6_000 },
+      "B-02-2: enforces official 4s SHUTDOWN_WATCHDOG_MS budget within 100ms tolerance without refresh on stop-first and timeout-first",
+      { timeout: 15_000 },
+      async () => {
+        // 1. Official 4s budget: stop before 1s write timeout
+        {
+          const stdout = new StallableWritable("callback-hang");
+          const h = makeHarness({ stdout, watchdogMs: SHUTDOWN_WATCHDOG_MS });
+          let stopCalls = 0;
+          let writeRejected = false;
+
+          const app: KernelApp = {
+            async request(ctx) {
+              await ctx.emit({ data: b64("official-4s-1") }).catch(() => {
+                writeRejected = true;
+              });
+              return { data: "" };
+            },
+            stop() {
+              stopCalls++;
+              return new Promise<void>(() => {});
+            },
+          };
+
+          const done = runKernelAppWithRuntime(app, h.runtime);
+          writeFrame(h.stdin, {
+            kind: "request",
+            id: ID_A,
+            payload: { data: "" },
+          });
+          await stdout.waitForStall();
+          const stopSentAt = performance.now();
+          writeFrame(h.stdin, { kind: "stop" });
+
+          await expect(done).rejects.toThrow(/timed out|write/i);
+          const elapsed = performance.now() - stopSentAt;
+          expect(stopCalls).toBe(1);
+          expect(writeRejected).toBe(true);
+          expect(elapsed).toBeGreaterThanOrEqual(SHUTDOWN_WATCHDOG_MS - 50);
+          expect(elapsed).toBeLessThanOrEqual(SHUTDOWN_WATCHDOG_MS + 100);
+          expect(h.getExitCode()).toBe(1);
+          expect(h.getForceExitCode()).toBe(1);
+        }
+
+        // 2. Official 4s budget: 1s write timeout before stop + EOF
+        {
+          const stdout = new StallableWritable("drain-hang");
+          const h = makeHarness({ stdout, watchdogMs: SHUTDOWN_WATCHDOG_MS });
+          let stopCalls = 0;
+          let failureAt = 0;
+          let writeRejected = false;
+
+          const app: KernelApp = {
+            async request(ctx) {
+              await ctx.emit({ data: b64("official-4s-2") }).catch(() => {
+                writeRejected = true;
+              });
+              return { data: "" };
+            },
+            stop() {
+              stopCalls++;
+              failureAt = performance.now();
+              setTimeout(() => {
+                writeFrame(h.stdin, { kind: "stop" });
+                h.stdin.end();
+              }, 300);
+              return new Promise<void>(() => {});
+            },
+          };
+
+          const done = runKernelAppWithRuntime(app, h.runtime);
+          writeFrame(h.stdin, {
+            kind: "request",
+            id: ID_A,
+            payload: { data: "" },
+          });
+
+          await expect(done).rejects.toThrow(/timed out|write/i);
+          const elapsed = performance.now() - failureAt;
+          expect(stopCalls).toBe(1);
+          expect(writeRejected).toBe(true);
+          expect(elapsed).toBeGreaterThanOrEqual(SHUTDOWN_WATCHDOG_MS - 50);
+          expect(elapsed).toBeLessThanOrEqual(SHUTDOWN_WATCHDOG_MS + 100);
+          expect(h.getExitCode()).toBe(1);
+          expect(h.getForceExitCode()).toBe(1);
+        }
+      },
+    );
+
+    it(
+      "SDK-B02-06: allows healthy bounded backpressure (<1s) and idle > 4.1s without false kill",
+      { timeout: 10_000 },
       async () => {
         const written: Buffer[] = [];
         const slowStdout = new Writable({
@@ -1381,7 +1708,11 @@ describe(
             }, 80);
           },
         });
-        const h = makeHarness({ stdout: slowStdout, watchdogMs: 150 });
+        // Official 4s shutdown watchdog
+        const h = makeHarness({
+          stdout: slowStdout,
+          watchdogMs: SHUTDOWN_WATCHDOG_MS,
+        });
         let stopCalls = 0;
 
         const app: KernelApp = {
@@ -1402,8 +1733,8 @@ describe(
           payload: { data: "" },
         });
 
-        // Wait for healthy backpressure writes + response to finish, then remain idle > 1.2s (> watchdogMs and > 1s write deadline)
-        await new Promise((r) => setTimeout(r, 1_300));
+        // Wait for healthy backpressure writes + response, then remain idle > 4.1s (> official 4s watchdog)
+        await new Promise((r) => setTimeout(r, 4_250));
         writeFrame(h.stdin, { kind: "stop" });
         await done;
 

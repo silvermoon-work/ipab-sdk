@@ -173,7 +173,19 @@ class SerializedFrameWriter {
       return;
     }
 
-    const remainingMs = Math.max(0, next.deadlineAt - performance.now());
+    const remainingMs = next.deadlineAt - performance.now();
+    if (remainingMs <= 0) {
+      const error = new Error(
+        `stdout write timed out after ${this.#writeTimeoutMs}ms`,
+      );
+      this.#cancelWrite = (reason) => {
+        this.#cancelWrite = undefined;
+        next.reject(reason);
+      };
+      this.#failChannel(error);
+      return;
+    }
+
     let writeTimer: ReturnType<typeof setTimeout> | undefined;
     const clearWriteTimer = (): void => {
       if (writeTimer !== undefined) {
@@ -181,12 +193,22 @@ class SerializedFrameWriter {
         writeTimer = undefined;
       }
     };
+    const isExpired = (): boolean => performance.now() >= next.deadlineAt;
+    const failExpired = (): void => {
+      this.#failChannel(
+        new Error(`stdout write timed out after ${this.#writeTimeoutMs}ms`),
+      );
+    };
 
     let callbackDone = false;
     let writable = false;
 
     const maybeAdvance = (): void => {
       if (callbackDone && writable && !this.#failure) {
+        if (isExpired()) {
+          failExpired();
+          return;
+        }
         clearWriteTimer();
         this.#queuedBytes -= next.frame.length;
         this.#cancelWrite = undefined;
@@ -196,6 +218,10 @@ class SerializedFrameWriter {
     };
 
     const onDrain = (): void => {
+      if (isExpired()) {
+        failExpired();
+        return;
+      }
       writable = true;
       maybeAdvance();
     };
@@ -207,15 +233,17 @@ class SerializedFrameWriter {
     };
     writeTimer = setTimeout(() => {
       writeTimer = undefined;
-      this.#failChannel(
-        new Error(`stdout write timed out after ${this.#writeTimeoutMs}ms`),
-      );
+      failExpired();
     }, remainingMs);
 
     try {
       writable = this.#stream.write(next.frame, (err) => {
         if (err) {
           this.#failChannel(err);
+          return;
+        }
+        if (isExpired()) {
+          failExpired();
           return;
         }
         callbackDone = true;

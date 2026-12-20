@@ -1780,7 +1780,7 @@ await runKernelAppWithRuntime(
             ).toBeGreaterThanOrEqual(950);
             expect(
               writeRejectedObservedMono - stalledObservedMono,
-            ).toBeLessThanOrEqual(1_150);
+            ).toBeLessThanOrEqual(1_100);
             anchorMono = stopSentMono;
           } else if (order === "timeout-first") {
             // Write timeout (~1s from stall) and cleanup must strictly precede late stop/EOF
@@ -1789,13 +1789,17 @@ await runKernelAppWithRuntime(
             ).toBeGreaterThanOrEqual(950);
             expect(
               cleanupObservedMono - stalledObservedMono,
-            ).toBeLessThanOrEqual(1_150);
+            ).toBeLessThanOrEqual(1_100);
             expect(stopSentMono - cleanupObservedMono).toBeGreaterThanOrEqual(
               250,
             );
             expect(
               writeRejectedObservedMono - cleanupObservedMono,
             ).toBeLessThanOrEqual(100);
+            expect(
+              exitMono - stalledObservedMono,
+              `${mode}/${order} total stall-to-exit <= 5200ms`,
+            ).toBeLessThanOrEqual(5_200);
             anchorMono = cleanupObservedMono;
           } else {
             // Near-simultaneous: stop and 1s write timeout compete within the same deadline window
@@ -1807,7 +1811,7 @@ await runKernelAppWithRuntime(
             ).toBeGreaterThanOrEqual(950);
             expect(
               cleanupObservedMono - stalledObservedMono,
-            ).toBeLessThanOrEqual(1_150);
+            ).toBeLessThanOrEqual(1_100);
             anchorMono = Math.min(stopSentMono, cleanupObservedMono);
           }
 

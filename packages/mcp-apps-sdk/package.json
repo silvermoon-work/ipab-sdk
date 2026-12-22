@@ -55,7 +55,7 @@
     "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
   },
   "dependencies": {
-    "@ipab/app-sdk": "workspace:*",
+    "@ipab/app-sdk": "0.1.0",
     "@modelcontextprotocol/sdk": "catalog:",
     "zod": "catalog:"
   },

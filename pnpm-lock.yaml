@@ -187,11 +187,17 @@ catalogs:
       specifier: 10.0.1
       version: 10.0.1
     '@ipab/app-protocol':
-      specifier: 0.1.0
-      version: 0.1.0
+      specifier: 0.3.0-rc.0
+      version: 0.3.0-rc.0
     '@ipab/bundle':
       specifier: 0.1.0
       version: 0.1.0
+    '@ipab/kernel':
+      specifier: 0.3.0
+      version: 0.3.0
+    '@ipab/kernel-client':
+      specifier: 0.3.0
+      version: 0.3.0
     '@modelcontextprotocol/sdk':
       specifier: 1.32.2
       version: 1.32.2
@@ -251,7 +257,7 @@ catalogs:
       version: 4.6.7
 
 patchedDependencies:
-  '@silvermoon-work/devtool.package-smoke@0.1.0': 5ad7077ab124436178207b2dff94449edca535f6e18e2d66ef493034641e2a77
+  '@silvermoon-work/devtool.package-smoke@0.1.0': 33bb1fac8e1d429d224adc60852fb0d6115a7f45f3c1e9631b55fa6ef2ec655e
 
 importers:
 
@@ -262,7 +268,7 @@ importers:
         version: 10.0.1(eslint@10.15.0(supports-color@10.2.2))
       '@ipab/app-protocol':
         specifier: 'catalog:'
-        version: 0.1.0
+        version: 0.3.0-rc.0
       '@ipab/app-sdk':
         specifier: workspace:*
         version: link:packages/app-sdk
@@ -283,7 +289,7 @@ importers:
         version: link:packages/web-app-sdk
       '@silvermoon-work/devtool.package-smoke':
         specifier: 0.1.0
-        version: 0.1.0(patch_hash=5ad7077ab124436178207b2dff94449edca535f6e18e2d66ef493034641e2a77)
+        version: 0.1.0(patch_hash=33bb1fac8e1d429d224adc60852fb0d6115a7f45f3c1e9631b55fa6ef2ec655e)
       '@silvermoon-work/devtool.publish-gate':
         specifier: 0.2.0
         version: 0.2.0
@@ -331,8 +337,14 @@ importers:
     dependencies:
       '@ipab/app-protocol':
         specifier: 'catalog:'
-        version: 0.1.0
+        version: 0.3.0-rc.0
+      '@ipab/kernel-client':
+        specifier: 'catalog:'
+        version: 0.3.0
     devDependencies:
+      '@ipab/kernel':
+        specifier: 'catalog:'
+        version: 0.3.0
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.6
@@ -379,8 +391,8 @@ importers:
   packages/mcp-apps-sdk:
     dependencies:
       '@ipab/app-sdk':
-        specifier: workspace:*
-        version: link:../app-sdk
+        specifier: 0.1.0
+        version: 0.1.0
       '@modelcontextprotocol/sdk':
         specifier: 'catalog:'
         version: 1.32.2(supports-color@10.2.2)(zod@4.6.7)
@@ -404,8 +416,8 @@ importers:
   packages/open-sdk:
     dependencies:
       '@ipab/app-sdk':
-        specifier: workspace:*
-        version: link:../app-sdk
+        specifier: 0.1.0
+        version: 0.1.0
       '@ipab/bundle':
         specifier: 'catalog:'
         version: 0.1.0(supports-color@10.2.2)
@@ -441,8 +453,8 @@ importers:
   packages/viewer-sdk:
     dependencies:
       '@ipab/app-sdk':
-        specifier: workspace:*
-        version: link:../app-sdk
+        specifier: 0.1.0
+        version: 0.1.0
       '@ipab/bundle':
         specifier: 'catalog:'
         version: 0.1.0(supports-color@10.2.2)
@@ -478,8 +490,8 @@ importers:
   packages/web-app-sdk:
     dependencies:
       '@ipab/app-sdk':
-        specifier: workspace:*
-        version: link:../app-sdk
+        specifier: 0.1.0
+        version: 0.1.0
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -663,6 +675,14 @@ packages:
     resolution: {integrity: sha512-Rd2845fVIEGiRDkffzoC2Dwf7d5Doa7fSMmQ8nnhBs1viJmvZUETBDRs4Sb9Gda46Zpn5zQD6FZJyG/fOSmxdQ==}
     engines: {node: '>=22.20.0'}
 
+  '@ipab/app-protocol@0.3.0-rc.0':
+    resolution: {integrity: sha512-XksGzn1xSw4NmimNbpkKj9R+Zs+BbO84E92W6AUebt3YW2zueR5abvGkvU8qqhVilTFz9xDhDWRQmudOs9KZGQ==}
+    engines: {node: '>=22.20.0'}
+
+  '@ipab/app-sdk@0.1.0':
+    resolution: {integrity: sha512-dswzVLg8sMJHWzGF35bXBj3TFaWQdONVMdvoEg/hJHgRusvFTPLMux1cPZcSfB2SFDnv6pOybF2XHC54C+qfEQ==}
+    engines: {node: '>=22.20.0'}
+
   '@ipab/bundle@0.1.0':
     resolution: {integrity: sha512-4cbkrW/1CsA7ycvcXrsw3EB9w4GJJysSmZBOg0KaeMet+RhvTtqPrYrqQLbOPjnMCnr22KMb7tjobfAzVmhacA==}
     engines: {node: '>=22.20.0'}
@@ -670,6 +690,47 @@ packages:
   '@ipab/ipfs-store@0.1.0':
     resolution: {integrity: sha512-7d9lTYgqg2Uzc6jMXSu2fRZc7OxicxnNqZSZnpSRSN5ENysYZDVACNskyMEgiJcAbH2qnUFfEIKwFKhVmwYNRw==}
     engines: {node: '>=22.20.0'}
+
+  '@ipab/kernel-client@0.3.0':
+    resolution: {integrity: sha512-f/palRP4vtb1pVVfA+1y6zI6kyf7X/HmWowz0xseG2WhtJ45vRWCPXbZlZ9GVAKkvfv4dAVT8RRnJQlbo+FXuQ==}
+    engines: {node: '>=22.0.0'}
+
+  '@ipab/kernel-darwin-arm64@0.3.0':
+    resolution: {integrity: sha512-xjscdIK8o069xV1QnVR0mfE9fXkQzoQX6ji5cQseLbpW3aW8TSijnb0EDnVRv4vU640fbfQRgA2gZE64UG3nzA==}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@ipab/kernel-darwin-x64@0.3.0':
+    resolution: {integrity: sha512-ItzUYqYzBAuczwH5ykKO98+jnSBHm931xs7BiNHb2s13hmGPyH1zOvY0p4dz/U8wcNMf6z2JCVLZ/VBI5/SiCQ==}
+    cpu: [x64]
+    os: [darwin]
+
+  '@ipab/kernel-linux-arm64-gnu@0.3.0':
+    resolution: {integrity: sha512-EcBh5mbyiZHd4SFlSPqsgbT0CxuY8XRwLS8KbRHF6XCqU0dbx2mOhLas1M5PrkKciCjT58fC1fZrqXth9byu5w==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@ipab/kernel-linux-x64-gnu@0.3.0':
+    resolution: {integrity: sha512-Ld/0VlNc7kX7AzRr1yMG/sl3BGiGOi9r/CAOEZT283J9r1qg4/NNdBV61UFPlpqoc5c2jc/Nf7emkllySnvfoQ==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@ipab/kernel-win32-arm64-msvc@0.3.0':
+    resolution: {integrity: sha512-LrSmmZlLeJ+j8NN7FeYOQgWWs/A7MQq9lsypr1BST5DoH4QjoBqIFrmbap9g5Vutha5PWqdaiYsiB4lweozCSA==}
+    cpu: [arm64]
+    os: [win32]
+
+  '@ipab/kernel-win32-x64-msvc@0.3.0':
+    resolution: {integrity: sha512-Q3tzY+9KiJjHd4vNrQqmdxMD44zmx4GpQHGcWkxJtC1SvMXmZWPMLvgshKXRExyJwvuBoHY+2hs2PSOeUIdRnQ==}
+    cpu: [x64]
+    os: [win32]
+
+  '@ipab/kernel@0.3.0':
+    resolution: {integrity: sha512-E3h3fckDX6uk3wR1BDKvUu8576b8+LM5XJ72k7eyr4CH413efY/N0GfS0WnCABrjveUOvGA6S9NjiN8skPe9Ew==}
+    engines: {node: '>=22.0.0'}
+    hasBin: true
 
   '@ipld/dag-cbor@10.0.2':
     resolution: {integrity: sha512-1eCD4YMTlkx5i36oQUmeAojLS/wu+XCd1Gs31BA0afk0TaVkhnyMofIAT/pi0wV3HS3/G7QSN/1NibhiksMyZQ==}
@@ -854,6 +915,7 @@ packages:
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [arm64]
     os: [linux]
+    libc: [glibc]
 
   '@rolldown/binding-linux-arm64-musl@1.4.0':
     resolution: {integrity: sha512-m82cq/8eVjEwNHiqY50PWlMUH7H41PJVuj4B5i6oHjRLvst5uelqfE4ssd+pOcRW0bFn4cyzZ50gXimZghlwSg==}
@@ -1812,18 +1874,21 @@ packages:
     engines: {node: '>= 12.0.0'}
     cpu: [arm64]
     os: [linux]
+    libc: [musl]
 
   lightningcss-linux-x64-gnu@1.33.0:
     resolution: {integrity: sha512-ar+Ju7LmcN0Jo4FpL4hpFybwNG9/3A/Br5KW2n2jyODg3MEZXaDYADdemoNS+BDNfMgKvylJLj4S5tyRActuAg==}
     engines: {node: '>= 12.0.0'}
     cpu: [x64]
     os: [linux]
+    libc: [glibc]
 
   lightningcss-linux-x64-musl@1.33.0:
     resolution: {integrity: sha512-RYiYbkokw0trfKqqzfF55lginwEPrD3OJDfTuJzFs1MK6iFnDenaz1fqLLtX4ITG3OktJQXOeTaw1awrBAlZPw==}
     engines: {node: '>= 12.0.0'}
     cpu: [x64]
     os: [linux]
+    libc: [musl]
 
   lightningcss-win32-arm64-msvc@1.33.0:
     resolution: {integrity: sha512-1K+MPfLSFVpphzpdbfkhlWk6wBrTObBzS2T6db10PNOZgR9GoVsAWzwNyuhUYYbTp23j+4RrncfujZ4uAzXvwA==}
@@ -2880,6 +2945,12 @@ snapshots:
 
   '@ipab/app-protocol@0.1.0': {}
 
+  '@ipab/app-protocol@0.3.0-rc.0': {}
+
+  '@ipab/app-sdk@0.1.0':
+    dependencies:
+      '@ipab/app-protocol': 0.1.0
+
   '@ipab/bundle@0.1.0(supports-color@10.2.2)':
     dependencies:
       '@ipab/ipfs-store': 0.1.0(supports-color@10.2.2)
@@ -2908,6 +2979,35 @@ snapshots:
     transitivePeerDependencies:
       - encoding
       - supports-color
+
+  '@ipab/kernel-client@0.3.0': {}
+
+  '@ipab/kernel-darwin-arm64@0.3.0':
+    optional: true
+
+  '@ipab/kernel-darwin-x64@0.3.0':
+    optional: true
+
+  '@ipab/kernel-linux-arm64-gnu@0.3.0':
+    optional: true
+
+  '@ipab/kernel-linux-x64-gnu@0.3.0':
+    optional: true
+
+  '@ipab/kernel-win32-arm64-msvc@0.3.0':
+    optional: true
+
+  '@ipab/kernel-win32-x64-msvc@0.3.0':
+    optional: true
+
+  '@ipab/kernel@0.3.0':
+    optionalDependencies:
+      '@ipab/kernel-darwin-arm64': 0.3.0
+      '@ipab/kernel-darwin-x64': 0.3.0
+      '@ipab/kernel-linux-arm64-gnu': 0.3.0
+      '@ipab/kernel-linux-x64-gnu': 0.3.0
+      '@ipab/kernel-win32-arm64-msvc': 0.3.0
+      '@ipab/kernel-win32-x64-msvc': 0.3.0
 
   '@ipld/dag-cbor@10.0.2':
     dependencies:
@@ -3235,7 +3335,7 @@ snapshots:
 
   '@rolldown/pluginutils@1.1.2': {}
 
-  '@silvermoon-work/devtool.package-smoke@0.1.0(patch_hash=5ad7077ab124436178207b2dff94449edca535f6e18e2d66ef493034641e2a77)': {}
+  '@silvermoon-work/devtool.package-smoke@0.1.0(patch_hash=33bb1fac8e1d429d224adc60852fb0d6115a7f45f3c1e9631b55fa6ef2ec655e)': {}
 
   '@silvermoon-work/devtool.publish-gate@0.2.0':
     dependencies:

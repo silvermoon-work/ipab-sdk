@@ -1,9 +1,12 @@
 # @ipab/app-sdk
 
-Layer 0 minimal kernel ABI types and thin runtime entry for IPAB applications.
-Requires Node.js >=22.20.0. Reexports the canonical protocol from
-[`@ipab/app-protocol`](https://www.npmjs.com/package/@ipab/app-protocol) while
-providing SDK runtime helpers. See the repository
+Layer 0 Kernel ABI 1.0.0 runtime runner and single-entry facade for IPAB
+applications. Requires Node.js >=22.20.0. Re-exports the canonical Kernel ABI
+1.0.0 stdio NDJSON protocol from
+[`@ipab/app-protocol`](https://www.npmjs.com/package/@ipab/app-protocol) and the
+Kernel HTTP/SSE client from
+[`@ipab/kernel-client`](https://www.npmjs.com/package/@ipab/kernel-client) while
+providing `runKernelApp`. See the repository
 [release guide](https://github.com/silvermoon-work/ipab-sdk/blob/main/CONTRIBUTING.md#releasing)
 for publishing conventions.
 
@@ -15,58 +18,55 @@ pnpm add @ipab/app-sdk
 
 ## Exports
 
-- `@ipab/app-sdk`: compatible reexports of canonical Layer 0 ABI types
-  (`IpabAppContext`, `VfsNode`, `DirEntry`, `OutputContent`, `IpabChannel`,
-  `JsonRpcMessage`, `OpenChannelOptions`, `IpabOpenSessionExtension`,
-  `IpabRawBlockExtension`, `IpabShutdownNegotiationExtension`), structured error
-  class (`IpabAbiError`), constants (`IPAB_ABI_VERSION`,
-  `IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES`,
-  `IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY`), context/extension guards
-  (`hasAppContext`, `getAppContext`, `hasOpenExtension`, `requireOpenExtension`,
-  `hasRawBlockExtension`, `requireRawBlockExtension`, `hasShutdownNegotiation`,
-  `registerShutdownHandler`), and `readBoundedStream`.
-- `@ipab/app-sdk/protocol`: full reexport of `@ipab/app-protocol/protocol`
-  (shared IPC channel naming, payload validation, wire frame guards, shutdown
-  negotiation frame guards/sanitizers, kernel channel handler interfaces for
-  IPAB runtime hosts, and the shared `IpabAbiError`).
+`@ipab/app-sdk` exposes a single root entry point (`.` plus `./package.json`):
 
-The canonical protocol owns types, constants, validators, wire frames, and the
-single error constructor. `IpabAbiError` is identical across both packages' root
-and `/protocol` entries, including errors thrown by SDK runtime helpers. Global
-context access/declarations, extension helpers, and `readBoundedStream` remain
-SDK-owned.
+- **Runner**: `runKernelApp`, plus types `KernelApp` and `KernelAppContext`.
+- **Canonical protocol (`@ipab/app-protocol`)**: `AppProtocolError`,
+  `parseDownFrame`, `encodeUpFrame`, `encodePayloadBytes`, `decodePayloadBytes`,
+  `isId`, `isPayload`, `readKernelEndpoint`, `validateArgv`, constants
+  (`KERNEL_ENDPOINT_ENV`, `MAX_FRAME_BYTES`, `MAX_PAYLOAD_BYTES`,
+  `MAX_ARGV_ITEMS`, `MAX_ARGV_BYTES`, `MAX_ARGV_JSON_BYTES`, `STOP_GRACE_MS`),
+  and frame/error types (`AppProtocolErrorCode`, `DownFrame`, `UpFrame`,
+  `RequestFrame`, `NotifyFrame`, `StopFrame`, `ResponseFrame`, `MessageFrame`,
+  `Payload`).
+- **Kernel client (`@ipab/kernel-client`)**: `KernelClient`, `KernelApiError`,
+  `KernelProtocolError`, and client/API types.
+
+The canonical `@ipab/app-protocol` owns frame parsing, encoding, constants,
+environment/argv validation, and the `AppProtocolError` constructor.
+`@ipab/kernel-client` owns the Kernel HTTP/SSE client and its error classes.
 
 ## Minimal Usage
 
 ```ts
 import {
-  getAppContext,
-  readBoundedStream,
-  type IpabAppContext,
+  runKernelApp,
+  encodePayloadBytes,
+  decodePayloadBytes,
 } from "@ipab/app-sdk";
 
-const ctx: IpabAppContext = getAppContext();
-
-// Read an asset from the current App Bundle
-const node = await ctx.get(ctx.appCid, "resources/config.json");
-if (node.type === "file") {
-  const bytes = await readBoundedStream(node.content, 1024 * 1024);
-  console.log(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-}
-
-// Open a zero-port JSON-RPC channel (e.g. "ipab.mcp")
-const channel = await ctx.openChannel("ipab.mcp");
-const unsubscribe = channel.onMessage((message) => {
-  console.log("Received:", message);
+await runKernelApp({
+  async request(ctx, payload) {
+    const text = new TextDecoder().decode(decodePayloadBytes(payload));
+    const head = await ctx.client.getHead();
+    return encodePayloadBytes(
+      new TextEncoder().encode(JSON.stringify({ text, head })),
+    );
+  },
+  async stop() {
+    // Graceful cleanup before process exit
+  },
 });
-await channel.send({ jsonrpc: "2.0", method: "ping" });
-unsubscribe();
-await channel.close();
 ```
 
-`IpabChannel.sessionId?: string` is the authoritative managed session identity
-when the host supplies it. It is not `channelId`, a run ID, or an MCP connection
-ID. Older/custom hosts may omit it; consumers must treat absence as unavailable,
-not synthesize an identity. The CLI passes through the session ID returned by
-Daemon channel registration; this additive property does not change ABI v1 or
-grant any write capability.
+### Stdio & Lifecycle Rules
+
+- `runKernelApp` reads `IPAB_KERNEL_ENDPOINT` via `readKernelEndpoint`, opens a
+  `KernelClient`, and processes LF-delimited NDJSON frames on `stdin` while
+  writing NDJSON response/message frames exclusively to `stdout`.
+- Frames exceeding `MAX_FRAME_BYTES` (1 MiB including the trailing LF) or
+  malformed lines trigger an immediate non-zero exit (`code 1`) with an
+  `AppProtocolError` diagnostic on `stderr` (never leaking endpoint tokens or
+  raw argv).
+- `stop` frames invoke `app.stop()` at most once (idempotent) and close `stdin`
+  cleanly.

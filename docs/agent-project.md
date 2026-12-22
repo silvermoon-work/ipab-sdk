@@ -13,21 +13,24 @@ This repository hosts six IPAB App SDK deliverables, including Layer 0:
 - `packages/viewer-sdk` (`@ipab/viewer-sdk`)
 - `packages/web-app-sdk` (`@ipab/web-app-sdk`)
 
-Core IPAB `0.1.0` packages (`@ipab/app-protocol`, `@ipab/bundle`,
-`@ipab/bundle-builder`, `@ipab/cli`, `@ipab/ipfs-store`) are published on npm
-and consumed via the `catalog:` protocol in `pnpm-workspace.yaml`. Internal SDK
-dependencies use `workspace:*`: MCP Apps and Web App depend on Layer 0; Open and
-Viewer depend on Layer 0 and MCP Apps (Viewer does not depend on Open). Layer 0
-has one runtime dependency, `@ipab/app-protocol` (`0.1.0` via `catalog:`), and
-the graph is acyclic. The canonical protocol has zero runtime dependencies.
-Development consumption of registry CLI/bundle tools is not a package cycle. Do
-not introduce cross-repository relative, `file:`, or `link:` dependencies.
+Core IPAB packages (`@ipab/app-protocol`, `@ipab/kernel-client`, `@ipab/kernel`,
+`@ipab/bundle`, `@ipab/bundle-builder`, `@ipab/cli`, `@ipab/ipfs-store`) are
+published on npm and consumed via the `catalog:` protocol in
+`pnpm-workspace.yaml`. Layer 0 `@ipab/app-sdk` (`0.2.0-rc.0`, Kernel ABI 1.0.0)
+has two runtime dependencies via `catalog:`: `@ipab/app-protocol` (`0.3.0-rc.0`)
+and `@ipab/kernel-client` (`0.3.0`), and the graph is acyclic. Upper-layer SDKs
+(`@ipab/mcp-apps-sdk`, `@ipab/open-sdk`, `@ipab/viewer-sdk`,
+`@ipab/web-app-sdk`) pin published `@ipab/app-sdk@0.1.0` until their respective
+migrations; Open and Viewer depend on MCP Apps via `workspace:*` (Viewer does
+not depend on Open). Development consumption of registry kernel/CLI/bundle tools
+is not a package cycle. Do not introduce cross-repository relative, `file:`, or
+`link:` dependencies.
 
-Preserve canonical protocol reexports, ABI, and wire/error behavior in
-`@ipab/app-sdk`; never copy or duplicate `IpabAbiError`. Context access, global
-declarations, extension helpers, and bounded stream reading remain in the SDK.
-Follow the npm Trusted Publisher and separately authorized exact-version release
-gates in `CONTRIBUTING.md`.
+Preserve canonical protocol and kernel-client re-exports, ABI, and wire/error
+behavior in `@ipab/app-sdk`; never copy or duplicate `AppProtocolError`,
+`KernelClient`, `KernelApiError`, or `KernelProtocolError`. Follow the npm
+Trusted Publisher and separately authorized exact-version release gates in
+`CONTRIBUTING.md`.
 
 ## Quality & release gates
 

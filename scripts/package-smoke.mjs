@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const names = JSON.parse(await readFile("smoke-packages.json", "utf8"));
 assert.deepEqual([...names].sort(), [
@@ -19,8 +18,10 @@ for (const name of names) {
   );
   if (name === "@ipab/app-sdk") {
     assert.deepEqual(pkg.dependencies, {
-      "@ipab/app-protocol": "0.1.0",
+      "@ipab/app-protocol": "0.3.0-rc.0",
+      "@ipab/kernel-client": "0.3.0",
     });
+    assert.deepEqual(Object.keys(pkg.exports).sort(), [".", "./package.json"]);
     for (const field of [
       "optionalDependencies",
       "peerDependencies",
@@ -30,7 +31,7 @@ for (const name of names) {
       assert.equal(
         Object.keys(pkg[field] ?? {}).length,
         0,
-        `Layer 0 must depend only on the canonical protocol (${field})`,
+        `Layer 0 must depend only on the canonical protocol and kernel client (${field})`,
       );
     }
   }
@@ -63,61 +64,79 @@ for (const name of names) {
 }
 
 const sdk = await import("@ipab/app-sdk");
-const sdkProtocol = await import("@ipab/app-sdk/protocol");
-const sdkRequire = createRequire(import.meta.resolve("@ipab/app-sdk"));
-const protocolManifestPath = sdkRequire.resolve(
-  "@ipab/app-protocol/package.json",
-);
-const protocolManifest = JSON.parse(
-  await readFile(protocolManifestPath, "utf8"),
-);
-const protocolEntry = (subpath) =>
-  pathToFileURL(
-    resolve(
-      dirname(protocolManifestPath),
-      protocolManifest.exports[subpath].import,
-    ),
-  ).href;
-const protocol = await import(protocolEntry("."));
-const protocolSubpath = await import(protocolEntry("./protocol"));
-for (const entry of [sdkProtocol, protocol, protocolSubpath]) {
-  assert.equal(entry.IpabAbiError, sdk.IpabAbiError);
+assert.equal(typeof sdk.runKernelApp, "function");
+
+for (const removed of [
+  "IpabAbiError",
+  "getAppContext",
+  "readBoundedStream",
+  "requireOpenExtension",
+  "requireRawBlockExtension",
+  "runKernelAppWithRuntime",
+  "NdjsonLineReader",
+]) {
   assert.equal(
-    entry.validateChannelPayload,
-    sdkProtocol.validateChannelPayload,
-  );
-  assert.equal(entry.isChannelMessageFrame, sdkProtocol.isChannelMessageFrame);
-  assert.throws(
-    () => entry.validateChannelPayload({ invalid: undefined }),
-    (error) =>
-      error.constructor === sdk.IpabAbiError &&
-      error.code === "CHANNEL_PAYLOAD_INVALID" &&
-      error.message ===
-        "Channel payload contains non-JSON value of type undefined.",
+    removed in sdk,
+    false,
+    `@ipab/app-sdk must not export removed or internal symbol ${removed}`,
   );
 }
-assert.throws(
-  () => sdk.getAppContext({ minAbiVersion: -1 }),
-  (error) =>
-    error.constructor === protocol.IpabAbiError &&
-    error.code === "OPERATION_FAILED",
+
+for (const removedSubpath of [
+  "@ipab/app-sdk/protocol",
+  "@ipab/app-sdk/kernel",
+]) {
+  await assert.rejects(
+    import(removedSubpath),
+    (error) => error?.code === "ERR_PACKAGE_PATH_NOT_EXPORTED",
+  );
+}
+
+const sdkScopeDir = resolve(
+  dirname(fileURLToPath(import.meta.resolve("@ipab/app-sdk"))),
+  "../..",
 );
-const context = {
-  abiVersion: sdk.IPAB_ABI_VERSION,
-  appCid: "smoke",
-  capabilities: new Set(),
-};
-for (const guard of [sdk.requireOpenExtension, sdk.requireRawBlockExtension]) {
-  assert.throws(
-    () => guard(context),
-    (error) =>
-      error.constructor === protocol.IpabAbiError &&
-      error.code === "ABI_UNSUPPORTED",
+async function importSdkDependency(pkgShortName) {
+  const depDir = join(sdkScopeDir, pkgShortName);
+  const manifest = JSON.parse(
+    await readFile(join(depDir, "package.json"), "utf8"),
   );
+  const entry = manifest.exports["."];
+  const importPath = typeof entry === "string" ? entry : entry.import;
+  return import(pathToFileURL(resolve(depDir, importPath)).href);
 }
-await assert.rejects(
-  sdk.readBoundedStream(new ReadableStream(), -1),
+const protocol = await importSdkDependency("app-protocol");
+const kernelClient = await importSdkDependency("kernel-client");
+
+assert.equal(sdk.AppProtocolError, protocol.AppProtocolError);
+assert.equal(sdk.parseDownFrame, protocol.parseDownFrame);
+assert.equal(sdk.encodeUpFrame, protocol.encodeUpFrame);
+assert.equal(sdk.encodePayloadBytes, protocol.encodePayloadBytes);
+assert.equal(sdk.decodePayloadBytes, protocol.decodePayloadBytes);
+assert.equal(sdk.readKernelEndpoint, protocol.readKernelEndpoint);
+assert.equal(sdk.validateArgv, protocol.validateArgv);
+assert.equal(sdk.isId, protocol.isId);
+assert.equal(sdk.isPayload, protocol.isPayload);
+
+assert.equal(sdk.KernelClient, kernelClient.KernelClient);
+assert.equal(sdk.KernelApiError, kernelClient.KernelApiError);
+assert.equal(sdk.KernelProtocolError, kernelClient.KernelProtocolError);
+
+assert.throws(
+  () => sdk.parseDownFrame("not-json"),
   (error) =>
-    error.constructor === protocol.IpabAbiError &&
-    error.code === "OPERATION_FAILED",
+    error.constructor === protocol.AppProtocolError &&
+    error.code === "INVALID_LINE",
+);
+assert.throws(
+  () => sdk.readKernelEndpoint({}),
+  (error) =>
+    error.constructor === protocol.AppProtocolError &&
+    error.code === "MISSING_ENDPOINT",
+);
+assert.throws(
+  () => sdk.validateArgv("not-an-array"),
+  (error) =>
+    error.constructor === protocol.AppProtocolError &&
+    error.code === "INVALID_ARGV",
 );

@@ -43,9 +43,10 @@ exact-SHA `ci.yaml` and `release-validation.yaml` runs. Manual
 
 ### Release order and Trusted Publishing gates
 
-The repository owns five deliverables, including Layer 0 `@ipab/app-sdk`, which
-reexports the canonical protocol from core's published `@ipab/app-protocol`
-(`0.1.0`, consumed via `catalog:`).
+The repository owns six deliverables, including Layer 0 `@ipab/app-sdk`, which
+re-exports the canonical Kernel ABI 1.0.0 protocol from core's published
+`@ipab/app-protocol` (`0.3.0-rc.0`, consumed via `catalog:`) and
+`@ipab/kernel-client` (`0.3.0`, consumed via `catalog:`).
 
 Before publishing any package, verify that its npm Trusted Publisher in the npm
 backend points to `silvermoon-work/ipab-sdk`, with workflow `publish-npm.yaml`

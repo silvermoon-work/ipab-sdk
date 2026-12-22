@@ -18,20 +18,23 @@ dependencies.
 
 ## Dependency boundary
 
-The package graph is acyclic: `@ipab/mcp-apps-sdk` and `@ipab/web-app-sdk`
-depend on Layer 0 `@ipab/app-sdk`; `@ipab/open-sdk` depends on Layer 0 and
-`@ipab/mcp-apps-sdk`; `@ipab/bundle-preview-ui` is independent of those SDKs.
-Dependencies within this repository use `workspace:*`.
+The package graph is acyclic: `@ipab/app-sdk` (`0.2.0-rc.0`, Kernel ABI 1.0.0)
+depends on `@ipab/app-protocol` (`0.3.0-rc.0`) and `@ipab/kernel-client`
+(`0.3.0`) via `catalog:` in `pnpm-workspace.yaml`. Upper-layer SDKs
+(`@ipab/mcp-apps-sdk`, `@ipab/open-sdk`, `@ipab/viewer-sdk`,
+`@ipab/web-app-sdk`) currently pin published `@ipab/app-sdk@0.1.0` until their
+respective Kernel ABI 1.0.0 migrations; `@ipab/open-sdk` and `@ipab/viewer-sdk`
+depend on `@ipab/mcp-apps-sdk` via `workspace:*`, and `@ipab/bundle-preview-ui`
+is independent of those SDKs.
 
-Core IPAB `0.1.0` packages (`@ipab/app-protocol`, `@ipab/bundle`,
-`@ipab/bundle-builder`, `@ipab/cli`, `@ipab/ipfs-store`) are published on npm
-and consumed via `catalog:` in `pnpm-workspace.yaml`. Layer 0 `@ipab/app-sdk`
-depends only on `@ipab/app-protocol` (`0.1.0`), which is owned by core
-`silvermoon-work/ipab`, has zero runtime dependencies, and does not depend on
-the SDK. All four entry points (both packages' root and `/protocol`) share one
-`IpabAbiError` constructor. SDK development or tests consuming core CLI and
-bundle tools from the registry do not create a package cycle. Cross-repository
-relative, `file:`, or `link:` dependencies are not used.
+Core IPAB packages (`@ipab/app-protocol`, `@ipab/kernel-client`, `@ipab/kernel`,
+`@ipab/bundle`, `@ipab/bundle-builder`, `@ipab/cli`, `@ipab/ipfs-store`) are
+published on npm and consumed via `catalog:` in `pnpm-workspace.yaml`.
+`@ipab/app-sdk` re-exports the canonical `AppProtocolError` from
+`@ipab/app-protocol` and `KernelClient` / error classes from
+`@ipab/kernel-client` without duplicating them. SDK development or tests
+consuming core kernel/CLI/bundle tools from the registry do not create a package
+cycle. Cross-repository relative, `file:`, or `link:` dependencies are not used.
 
 See [Contributing](./CONTRIBUTING.md#releasing) for the release order and
 Trusted Publishing release gates.

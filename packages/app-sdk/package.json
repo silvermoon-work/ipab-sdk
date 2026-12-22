@@ -1,8 +1,8 @@
 {
   "name": "@ipab/app-sdk",
-  "version": "0.1.0",
+  "version": "0.2.0-rc.0",
   "private": false,
-  "description": "Layer 0 minimal kernel ABI types and runtime entry for IPAB applications.",
+  "description": "Layer 0 Node.js subprocess ABI runner and protocol facade for IPAB applications (Kernel ABI 1.0.0).",
   "type": "module",
   "license": "MIT",
   "keywords": [
@@ -10,9 +10,10 @@
     "sdk",
     "app-sdk",
     "abi",
+    "kernel",
     "runtime",
-    "ipc",
-    "json-rpc"
+    "ndjson",
+    "subprocess"
   ],
   "files": [
     "dist",
@@ -39,10 +40,6 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./protocol": {
-      "types": "./dist/protocol.d.ts",
-      "import": "./dist/protocol.js"
-    },
     "./package.json": "./package.json"
   },
   "scripts": {
@@ -55,9 +52,11 @@
     "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
   },
   "dependencies": {
-    "@ipab/app-protocol": "catalog:"
+    "@ipab/app-protocol": "catalog:",
+    "@ipab/kernel-client": "catalog:"
   },
   "devDependencies": {
+    "@ipab/kernel": "catalog:",
     "@types/node": "catalog:",
     "@vitest/coverage-v8": "catalog:",
     "typescript": "catalog:",

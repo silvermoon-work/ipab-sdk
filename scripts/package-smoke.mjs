@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -17,6 +18,7 @@ for (const name of names) {
     await readFile(join("node_modules", name, "package.json"), "utf8"),
   );
   if (name === "@ipab/app-sdk") {
+    assert.equal(pkg.version, "0.2.0-rc.0");
     assert.deepEqual(pkg.dependencies, {
       "@ipab/app-protocol": "0.3.0-rc.0",
       "@ipab/kernel-client": "0.3.0",
@@ -65,6 +67,35 @@ for (const name of names) {
 
 const sdk = await import("@ipab/app-sdk");
 assert.equal(typeof sdk.runKernelApp, "function");
+
+const topLevelAppSdkPkg = JSON.parse(
+  await readFile(
+    fileURLToPath(import.meta.resolve("@ipab/app-sdk/package.json")),
+    "utf8",
+  ),
+);
+assert.equal(topLevelAppSdkPkg.version, "0.2.0-rc.0");
+
+for (const siblingName of [
+  "@ipab/mcp-apps-sdk",
+  "@ipab/open-sdk",
+  "@ipab/viewer-sdk",
+  "@ipab/web-app-sdk",
+]) {
+  const siblingEntry = import.meta.resolve(siblingName);
+  const siblingRequire = createRequire(siblingEntry);
+  const siblingAppSdkPkgPath = siblingRequire.resolve(
+    "@ipab/app-sdk/package.json",
+  );
+  const siblingAppSdkPkg = JSON.parse(
+    await readFile(siblingAppSdkPkgPath, "utf8"),
+  );
+  assert.equal(
+    siblingAppSdkPkg.version,
+    "0.1.0",
+    `${siblingName} must resolve @ipab/app-sdk@0.1.0, got ${siblingAppSdkPkg.version}`,
+  );
+}
 
 for (const removed of [
   "IpabAbiError",

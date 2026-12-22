@@ -20,7 +20,7 @@ index 1fa0d3467f00bf285ea8cd8274ca80ca3f3c642b..0a9f2d8e4b6c1e3a7f5d9c2b8a4e6f1d
      }
      if (!packages.length)
          throw new Error("No non-private packages to smoke-test.");
-@@ -71,23 +71,27 @@ export async function packageSmoke(options) {
+@@ -71,23 +71,28 @@ export async function packageSmoke(options) {
      }
      const work = await mkdtemp(join(tmpdir(), "package-smoke-"));
      try {
@@ -32,7 +32,8 @@ index 1fa0d3467f00bf285ea8cd8274ca80ca3f3c642b..0a9f2d8e4b6c1e3a7f5d9c2b8a4e6f1d
 -            overrides[pkg.name] = `file:${archive.replaceAll("\\", "/")}`;
 +            const tarball = `file:${archive.replaceAll("\\", "/")}`;
 +            dependencies[pkg.name] = tarball;
-+            overrides[`${pkg.name}@${pkg.version}`] = tarball;
++            const overrideKey = pkg.name === "@ipab/app-sdk" ? `${pkg.name}@${pkg.version}` : pkg.name;
++            overrides[overrideKey] = tarball;
          }
          const consumer = join(work, "consumer");
          await mkdir(consumer);

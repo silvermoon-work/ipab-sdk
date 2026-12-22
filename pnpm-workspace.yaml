@@ -43,7 +43,6 @@ minimumReleaseAgeExclude:
   - eslint@10.15.0
   - "@silvermoon-work/devtool.package-smoke@0.1.0"
   - "@silvermoon-work/devtool.publish-gate@0.2.0"
-  - "@ipab/app-protocol@0.1.0"
   - "@ipab/app-protocol@0.3.0-rc.0"
   - "@ipab/bundle@0.1.0"
   - "@ipab/bundle-builder@0.1.0"

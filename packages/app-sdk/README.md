@@ -119,6 +119,7 @@ compatibility shims:
 - Catch `AppProtocolError` (with `.code`) for protocol, endpoint, and argv
   errors, and `KernelApiError` / `KernelProtocolError` for Kernel HTTP/SSE
   errors.
-- Upper-layer SDKs (`@ipab/mcp-apps-sdk`, `@ipab/open-sdk`, `@ipab/viewer-sdk`,
-  `@ipab/web-app-sdk`) remain pinned to `@ipab/app-sdk@0.1.0` until their
-  follow-up migration.
+- Upper-layer SDKs (`@ipab/mcp-apps-sdk@0.2.0-rc.0`,
+  `@ipab/open-sdk@0.2.0-rc.0`, `@ipab/viewer-sdk@0.3.0-rc.0`,
+  `@ipab/web-app-sdk@0.2.0-rc.0`) have been migrated to
+  `@ipab/app-sdk@0.2.0-rc.0`.

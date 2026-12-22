@@ -16,18 +16,12 @@ for standalone non-MCP local Web Apps, use
 
 ## Embedding a child Session
 
-Declare `capabilities: [session.embed]` at the top level of `ipab.yaml`. The
-host must list the **built App CID** in the comma-separated
-`IPAB_SESSION_EMBED_ALLOWLIST` and restart the Daemon. A rebuild with a new CID
-requires a new grant. Each container in a chain needs its own grant; the legacy
-`maxEmbedDepth` setting no longer governs authorization.
-
-On the Node side, use `await context.openChannel("ipab.embed/v1")` and send
-JSON-RPC `open` with `params: { kind: "target", target: bundleCid }`. Use a
-complete CID or a permitted `ipab://` URI, not a local path or session ID. Relay
-`rpc`, `events` and `detach` only for the returned attachment. Do not retry
-`CHANNEL_FORBIDDEN` through Console APIs. An older host may instead report
-`CHANNEL_UNSUPPORTED` or `CHANNEL_NOT_FOUND`.
+`@ipab/mcp-apps-sdk/view` provides a transport-agnostic browser host bridge
+(`createEmbeddedSessionHostBridge`) for mounting a child `EmbedSessionHandle`
+inside a parent MCP App view. Obtain the child handle and relay `rpc`, `events`,
+and `detach` through the host-provided `EmbeddedSessionTransport`
+implementation; Kernel ABI 1.0.0 (`@ipab/app-sdk`) does not expose a
+`context.openChannel` API.
 
 **Breaking change:** narrow the returned handle by `uiKind`. For MCP Apps, pass
 the live client returned by `connectMcpAppView` that the parent uses for its own
@@ -56,7 +50,7 @@ report CSP failures instead of falling back to `srcdoc`.
 - The bridge routes only `tools/call` and `resources/read` to the child
   attachment. Model context goes to the outer host, **not** a child cache. Set
   `allowMessages: true` per trusted bridge to also permit a single user text
-  block via `ui/message`. Neither route falls back to the Daemon.
+  block via `ui/message`. Neither route falls back to the host automatically.
 - Ping is local. Opt into `onLog` and `openLink` independently; the latter
   receives absolute HTTP(S) URLs and must return `true` only after approval and
   successful opening. To enable mode requests, supply both
@@ -94,10 +88,10 @@ Runtime dependencies include `@ipab/app-sdk`, `@modelcontextprotocol/sdk`, and
 
 For static View hosting, set `assetEntry` to the HTML path inside the App Bundle
 (such as `resources/mcp/viewer.html`) or relative to the view's `assetRoot`
-(such as `viewer.html`). By default, the Daemon serves the `resources/mcp`
-subtree (`DEFAULT_MCP_APP_ASSET_ROOT`) at `/ui/r/<assetsBundleCid>/` and strips
-that prefix when resolving the frame URL. Apps can override this directory per
-app or per view via `assetRoot` (any non-hidden subdirectory under `resources/`,
+(such as `viewer.html`). By default, the host serves the `resources/mcp` subtree
+(`DEFAULT_MCP_APP_ASSET_ROOT`) at `/ui/r/<assetsBundleCid>/` and strips that
+prefix when resolving the frame URL. Apps can override this directory per app or
+per view via `assetRoot` (any non-hidden subdirectory under `resources/`,
 validated with `normalizeAssetRoot`).
 
 `renderHtml` is optional when `assetEntry` is provided: the default

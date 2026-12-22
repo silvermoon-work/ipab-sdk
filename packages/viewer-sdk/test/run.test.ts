@@ -227,6 +227,34 @@ describe("parseViewerInput", () => {
       /exact content Bundle CID/i,
     );
   });
+
+  it("validates business argv against explicit bundleCid", () => {
+    expect(parseViewerInput([], VALID_BUNDLE_CID)).toEqual({
+      bundleCid: VALID_BUNDLE_CID,
+    });
+    expect(
+      parseViewerInput(
+        ["--app-cid", VALID_APP_CID, "--no-open"],
+        VALID_BUNDLE_CID,
+      ),
+    ).toEqual({
+      bundleCid: VALID_BUNDLE_CID,
+    });
+    expect(
+      parseViewerInput(["--no-open", VALID_BUNDLE_CID], VALID_BUNDLE_CID),
+    ).toEqual({
+      bundleCid: VALID_BUNDLE_CID,
+    });
+    expect(() => parseViewerInput([VALID_APP_CID], VALID_BUNDLE_CID)).toThrow(
+      /Conflicting content Bundle CID/i,
+    );
+    expect(() =>
+      parseViewerInput([VALID_BUNDLE_CID, "--extra"], VALID_BUNDLE_CID),
+    ).toThrow(/Unexpected extra arguments/i);
+    expect(() => parseViewerInput(["--extra"], VALID_BUNDLE_CID)).toThrow(
+      /exact content Bundle CID/i,
+    );
+  });
 });
 
 describe("createKernelBundleLoader", () => {
@@ -427,5 +455,58 @@ describe("createViewerKernelApp", () => {
       new TextDecoder().decode(decodePayloadBytes(raw)),
     ) as Record<string, unknown>;
     expect(reply["error"]).toBeDefined();
+  });
+
+  it("validates ctx.argv against explicit bundleCid (allows omit/same, rejects conflict/extra)", async () => {
+    const client = createMockKernelClient(createSampleTrees());
+    const initPayload = encodePayloadBytes(
+      new TextEncoder().encode(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "test", version: "1.0.0" },
+          },
+        }),
+      ),
+    );
+
+    const runInit = async (argv: string[]) => {
+      const app = createViewerKernelApp({
+        viewer: makeDefinition(),
+        bundleCid: VALID_BUNDLE_CID,
+        appCid: VALID_APP_CID,
+      });
+      const ac = new AbortController();
+      const ctx: KernelAppContext = {
+        client,
+        argv,
+        signal: ac.signal,
+        emit: async () => {},
+      };
+      const raw = await app.request(ctx, initPayload);
+      const reply = JSON.parse(
+        new TextDecoder().decode(decodePayloadBytes(raw)),
+      ) as { result?: unknown; error?: { message?: string } };
+      await app.stop?.(ctx);
+      return reply;
+    };
+
+    // Omitted target or matching CID succeeds
+    expect((await runInit([])).error).toBeUndefined();
+    expect(
+      (await runInit(["--no-open", VALID_BUNDLE_CID])).error,
+    ).toBeUndefined();
+
+    // Conflicting CID in ctx.argv is rejected
+    const conflict = await runInit([VALID_APP_CID]);
+    expect(conflict.error?.message).toMatch(/Conflicting content Bundle CID/i);
+
+    // Extra argument in ctx.argv is rejected
+    const extra = await runInit([VALID_BUNDLE_CID, "--extra"]);
+    expect(extra.error?.message).toMatch(/Unexpected extra arguments/i);
   });
 });

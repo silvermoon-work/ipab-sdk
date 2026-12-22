@@ -1,8 +1,40 @@
 import assert from "node:assert/strict";
-import { readFile, realpath } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+/**
+ * Resolve an ESM specifier using Node's native ESM resolver scoped to `parentDir`
+ * (without relying on the ignored second argument of `import.meta.resolve` when
+ * `--experimental-import-meta-resolve` is not enabled).
+ */
+function resolveEsmFromDir(specifier, parentDir) {
+  return execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      "process.stdout.write(import.meta.resolve(process.argv[1]))",
+      "--",
+      specifier,
+    ],
+    {
+      cwd: parentDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+}
 
 const names = JSON.parse(await readFile("smoke-packages.json", "utf8"));
 assert.deepEqual([...names].sort(), [
@@ -77,6 +109,52 @@ const rootAppSdkEntryPath = await realpath(
 const topLevelAppSdkPkg = JSON.parse(await readFile(rootAppSdkPkgPath, "utf8"));
 assert.equal(topLevelAppSdkPkg.version, "0.2.0-rc.0");
 
+// Prove that resolveEsmFromDir genuinely honors different parent directories
+// (unlike two-argument import.meta.resolve without --experimental-import-meta-resolve).
+const probeRoot = await mkdtemp(join(tmpdir(), "ipab-smoke-esm-parent-"));
+try {
+  const dirA = join(probeRoot, "a");
+  const dirB = join(probeRoot, "b");
+  for (const dir of [dirA, dirB]) {
+    const pkgDir = join(dir, "node_modules", "smoke-parent-probe");
+    await mkdir(pkgDir, { recursive: true });
+    await writeFile(
+      join(pkgDir, "package.json"),
+      JSON.stringify({
+        name: "smoke-parent-probe",
+        type: "module",
+        exports: "./index.mjs",
+      }),
+    );
+    await writeFile(join(pkgDir, "index.mjs"), "export default 1;\n");
+  }
+  const resolvedA = await realpath(
+    fileURLToPath(resolveEsmFromDir("smoke-parent-probe", dirA)),
+  );
+  const resolvedB = await realpath(
+    fileURLToPath(resolveEsmFromDir("smoke-parent-probe", dirB)),
+  );
+  assert.equal(
+    resolvedA,
+    await realpath(
+      join(dirA, "node_modules", "smoke-parent-probe", "index.mjs"),
+    ),
+  );
+  assert.equal(
+    resolvedB,
+    await realpath(
+      join(dirB, "node_modules", "smoke-parent-probe", "index.mjs"),
+    ),
+  );
+  assert.notEqual(
+    resolvedA,
+    resolvedB,
+    "consumer-scoped ESM resolution must yield distinct targets for distinct parent directories",
+  );
+} finally {
+  await rm(probeRoot, { recursive: true, force: true });
+}
+
 for (const siblingName of [
   "@ipab/mcp-apps-sdk",
   "@ipab/open-sdk",
@@ -84,7 +162,9 @@ for (const siblingName of [
   "@ipab/web-app-sdk",
 ]) {
   const siblingEntry = import.meta.resolve(siblingName);
-  const siblingRequire = createRequire(siblingEntry);
+  const siblingRealEntry = await realpath(fileURLToPath(siblingEntry));
+  const siblingRealDir = dirname(siblingRealEntry);
+  const siblingRequire = createRequire(siblingRealEntry);
   const siblingAppSdkPkgPath = await realpath(
     siblingRequire.resolve("@ipab/app-sdk/package.json"),
   );
@@ -102,7 +182,7 @@ for (const siblingName of [
     `${siblingName} must resolve the exact same @ipab/app-sdk package.json realpath as root (${rootAppSdkPkgPath}), got ${siblingAppSdkPkgPath}`,
   );
   const siblingAppSdkEntryPath = await realpath(
-    fileURLToPath(import.meta.resolve("@ipab/app-sdk", siblingEntry)),
+    fileURLToPath(resolveEsmFromDir("@ipab/app-sdk", siblingRealDir)),
   );
   assert.equal(
     siblingAppSdkEntryPath,

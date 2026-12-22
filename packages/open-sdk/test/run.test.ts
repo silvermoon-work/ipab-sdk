@@ -72,8 +72,14 @@ function createFakeKernelCtx(argv: string[] = []): {
 }
 
 describe("parseOpenInput & createEditorKernelApp & subpath exports", () => {
-  it("parses positional bundleCid via parseOpenInput", () => {
+  it("parses positional bundleCid and validates explicit bundleCid via parseOpenInput", () => {
     expect(parseOpenInput([VALID_CID_1])).toEqual({
+      bundleCid: VALID_CID_1,
+    });
+    expect(parseOpenInput([], VALID_CID_1)).toEqual({
+      bundleCid: VALID_CID_1,
+    });
+    expect(parseOpenInput(["--no-open", VALID_CID_1], VALID_CID_1)).toEqual({
       bundleCid: VALID_CID_1,
     });
 
@@ -82,6 +88,12 @@ describe("parseOpenInput & createEditorKernelApp & subpath exports", () => {
     );
     expect(() => parseOpenInput([VALID_CID_1, VALID_CID_2])).toThrow(
       /Expected exactly one content Bundle CID/,
+    );
+    expect(() => parseOpenInput([VALID_CID_2], VALID_CID_1)).toThrow(
+      /Conflicting content Bundle CID/,
+    );
+    expect(() => parseOpenInput([VALID_CID_1, "--extra"], VALID_CID_1)).toThrow(
+      /Unexpected extra arguments/,
     );
   });
 
@@ -232,5 +244,54 @@ describe("parseOpenInput & createEditorKernelApp & subpath exports", () => {
       new TextDecoder().decode(decodePayloadBytes(resp)),
     ) as { error?: { message?: string } };
     expect(decoded.error?.message).toMatch(/no App Bundle CID was provided/);
+  });
+
+  it("validates ctx.argv against explicit bundleCid in createEditorKernelApp", async () => {
+    const storage = await createMemoryStorage();
+    const editor = defineEditor({
+      name: "note-editor",
+      version: "1.0.0",
+      model: z.object({ text: z.string() }),
+      codecs: [{ type: noteType, load: () => ({ text: "hi" }) }],
+      views: [],
+    });
+    const initReq = encodePayloadBytes(
+      new TextEncoder().encode(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "test", version: "1.0.0" },
+          },
+        }),
+      ),
+    );
+
+    const runInit = async (argv: string[]) => {
+      const app = createEditorKernelApp({
+        editor,
+        bundleCid: VALID_CID_1,
+        createStorage: () => storage,
+      });
+      const { ctx } = createFakeKernelCtx(argv);
+      const resp = await app.request(ctx, initReq);
+      const decoded = JSON.parse(
+        new TextDecoder().decode(decodePayloadBytes(resp)),
+      ) as { result?: unknown; error?: { message?: string } };
+      await app.stop?.(ctx);
+      return decoded;
+    };
+
+    expect((await runInit([])).error).toBeUndefined();
+    expect((await runInit(["--no-open", VALID_CID_1])).error).toBeUndefined();
+
+    const conflict = await runInit([VALID_CID_2]);
+    expect(conflict.error?.message).toMatch(/Conflicting content Bundle CID/);
+
+    const extra = await runInit([VALID_CID_1, "--extra"]);
+    expect(extra.error?.message).toMatch(/Unexpected extra arguments/);
   });
 });

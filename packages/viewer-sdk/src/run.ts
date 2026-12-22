@@ -36,12 +36,39 @@ export interface RunViewerOptions<Model = unknown> {
 /**
  * Parse a single exact content Bundle CID from Viewer CLI arguments.
  * Ignores `--app-cid <cid>`, `--app-cid=<cid>`, and `--no-open`.
+ *
+ * When `explicitBundleCid` is provided, business argv (after stripping asset
+ * and `--no-open` arguments) may either omit the target CID or repeat the exact
+ * same CID; conflicting CIDs and extra arguments are rejected.
  */
-export function parseViewerInput(argv: readonly string[]): {
+export function parseViewerInput(
+  argv: readonly string[],
+  explicitBundleCid?: string,
+): {
   readonly bundleCid: string;
 } {
   const { restArgv } = parseAppCidFromArgv(argv);
   const business = restArgv.filter((arg) => arg !== "--no-open");
+
+  if (explicitBundleCid !== undefined) {
+    const validatedExplicit = assertExactBundleCid(explicitBundleCid);
+    if (business.length === 0) {
+      return { bundleCid: validatedExplicit };
+    }
+    if (business.length > 1) {
+      throw new Error(
+        `Unexpected extra arguments when bundleCid is explicitly provided (${String(business.length)} arguments)`,
+      );
+    }
+    const argvCid = assertExactBundleCid(business[0]!);
+    if (argvCid !== validatedExplicit) {
+      throw new Error(
+        `Conflicting content Bundle CID: explicit "${validatedExplicit}" does not match argv "${argvCid}"`,
+      );
+    }
+    return { bundleCid: validatedExplicit };
+  }
+
   if (business.length !== 1) {
     throw new Error("Expected exactly one content Bundle CID");
   }
@@ -51,10 +78,7 @@ export function parseViewerInput(argv: readonly string[]): {
 function buildViewerServerFactory<Model>(options: RunViewerOptions<Model>) {
   return async (ctx: McpKernelServerFactoryContext) => {
     const effectiveArgv = options.argv ?? ctx.argv;
-    const bundleCid =
-      options.bundleCid !== undefined
-        ? assertExactBundleCid(options.bundleCid)
-        : parseViewerInput(effectiveArgv).bundleCid;
+    const { bundleCid } = parseViewerInput(effectiveArgv, options.bundleCid);
 
     const loader =
       options.loader ??

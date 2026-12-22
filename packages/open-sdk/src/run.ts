@@ -31,10 +31,13 @@ export {
   type RunViewerOptions,
 };
 
-export function parseOpenInput(argv: readonly string[]): {
+export function parseOpenInput(
+  argv: readonly string[],
+  explicitBundleCid?: string,
+): {
   readonly bundleCid: string;
 } {
-  return parseViewerInput(argv);
+  return parseViewerInput(argv, explicitBundleCid);
 }
 
 export interface RunEditorOptions<Model = unknown> {
@@ -94,10 +97,7 @@ export function createEditorKernelApp<Model = unknown>(
       : {}),
     createServer: async (ctx) => {
       const effectiveArgv = options.argv ?? ctx.argv;
-      const bundleCid =
-        options.bundleCid !== undefined
-          ? options.bundleCid
-          : parseOpenInput(effectiveArgv).bundleCid;
+      const { bundleCid } = parseOpenInput(effectiveArgv, options.bundleCid);
 
       const storage = options.createStorage
         ? options.createStorage(ctx)

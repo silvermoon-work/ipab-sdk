@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -68,12 +68,13 @@ for (const name of names) {
 const sdk = await import("@ipab/app-sdk");
 assert.equal(typeof sdk.runKernelApp, "function");
 
-const topLevelAppSdkPkg = JSON.parse(
-  await readFile(
-    fileURLToPath(import.meta.resolve("@ipab/app-sdk/package.json")),
-    "utf8",
-  ),
+const rootAppSdkPkgPath = await realpath(
+  fileURLToPath(import.meta.resolve("@ipab/app-sdk/package.json")),
 );
+const rootAppSdkEntryPath = await realpath(
+  fileURLToPath(import.meta.resolve("@ipab/app-sdk")),
+);
+const topLevelAppSdkPkg = JSON.parse(await readFile(rootAppSdkPkgPath, "utf8"));
 assert.equal(topLevelAppSdkPkg.version, "0.2.0-rc.0");
 
 for (const siblingName of [
@@ -84,8 +85,8 @@ for (const siblingName of [
 ]) {
   const siblingEntry = import.meta.resolve(siblingName);
   const siblingRequire = createRequire(siblingEntry);
-  const siblingAppSdkPkgPath = siblingRequire.resolve(
-    "@ipab/app-sdk/package.json",
+  const siblingAppSdkPkgPath = await realpath(
+    siblingRequire.resolve("@ipab/app-sdk/package.json"),
   );
   const siblingAppSdkPkg = JSON.parse(
     await readFile(siblingAppSdkPkgPath, "utf8"),
@@ -95,6 +96,30 @@ for (const siblingName of [
     "0.2.0-rc.0",
     `${siblingName} must resolve @ipab/app-sdk@0.2.0-rc.0, got ${siblingAppSdkPkg.version}`,
   );
+  assert.equal(
+    siblingAppSdkPkgPath,
+    rootAppSdkPkgPath,
+    `${siblingName} must resolve the exact same @ipab/app-sdk package.json realpath as root (${rootAppSdkPkgPath}), got ${siblingAppSdkPkgPath}`,
+  );
+  const siblingAppSdkEntryPath = await realpath(
+    fileURLToPath(import.meta.resolve("@ipab/app-sdk", siblingEntry)),
+  );
+  assert.equal(
+    siblingAppSdkEntryPath,
+    rootAppSdkEntryPath,
+    `${siblingName} must resolve the exact same @ipab/app-sdk entry realpath as root (${rootAppSdkEntryPath}), got ${siblingAppSdkEntryPath}`,
+  );
+  const siblingSdk = await import(pathToFileURL(siblingAppSdkEntryPath).href);
+  assert.equal(
+    siblingSdk,
+    sdk,
+    `${siblingName} must share the exact @ipab/app-sdk module singleton with root`,
+  );
+  assert.equal(siblingSdk.runKernelApp, sdk.runKernelApp);
+  assert.equal(siblingSdk.AppProtocolError, sdk.AppProtocolError);
+  assert.equal(siblingSdk.KernelClient, sdk.KernelClient);
+  assert.equal(siblingSdk.KernelApiError, sdk.KernelApiError);
+  assert.equal(siblingSdk.KernelProtocolError, sdk.KernelProtocolError);
 }
 
 for (const removed of [

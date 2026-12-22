@@ -32,10 +32,11 @@ MCP Apps hosts on top of `@ipab/app-sdk` (Kernel ABI 1.0) and
   and optional `get_view_state` / `set_view_state`
   (`visibility: ["model", "app"]`), `set_citations` (`visibility: ["model"]`),
   and `session_state` (`visibility: ["app"]`).
-- **Kernel ABI 1.0 Integration**: `runViewer` runs on `@ipab/mcp-apps-sdk`'s
-  `runMcpApp` over Kernel JSON-RPC, loading the target Bundle via
+- **Kernel ABI 1.0 Integration**: `runViewer` runs via `createViewerKernelApp`
+  on `@ipab/mcp-apps-sdk`'s `createMcpKernelApp` + `@ipab/app-sdk`'s
+  `runKernelApp` over Kernel JSON-RPC, loading the target Bundle via
   `createKernelBundleLoader(ctx.client)` (`content.inspect` / `content.list` /
-  `downloadFile`) and serving `ui://` assets from `appCid` via `content.open`.
+  `downloadFile`) and serving `ui://` assets from `appCid` via `downloadFile`.
 
 ## Node Entry (`@ipab/viewer-sdk`)
 
@@ -96,16 +97,16 @@ await runViewer({ viewer });
 ## Browser Entry (`@ipab/viewer-sdk/view`)
 
 Use `@ipab/viewer-sdk/view` in self-contained HTML views to connect to the host,
-subscribe to live `session_state` updates (including `load_bundle` refreshes),
-and mount citation-based selection (`mountViewerSelection`) so humans can pick
-elements as `[1]`, `[2]` and reference them directly in chat. Clicking a
-Citation item in the panel locates and focuses its target (invoking
-`onFocusTarget` when provided). The floating Citations dock is draggable within
-the viewport by default (`draggable?: boolean`, default `true`) via either the
-floating button or the panel header, and automatically follows
-`runtime.hostContext.theme` (including live `subscribeHostContext` updates) when
-`theme` is `"auto"` (default), with optional `"light"` / `"dark"` override via
-`options.theme` or `selection.setTheme(...)`.
+subscribe to live `session_state` updates, and mount citation-based selection
+(`mountViewerSelection`) so humans can pick elements as `[1]`, `[2]` and
+reference them directly in chat. Clicking a Citation item in the panel locates
+and focuses its target (invoking `onFocusTarget` when provided). The floating
+Citations dock is draggable within the viewport by default
+(`draggable?: boolean`, default `true`) via either the floating button or the
+panel header, and automatically follows `runtime.hostContext.theme` (including
+live `subscribeHostContext` updates) when `theme` is `"auto"` (default), with
+optional `"light"` / `"dark"` override via `options.theme` or
+`selection.setTheme(...)`.
 
 ```ts
 import { bootViewer, mountViewerSelection } from "@ipab/viewer-sdk/view";
@@ -176,17 +177,11 @@ runtime.subscribe((state) => {
 
 ## Tool Visibility Matrix
 
-| Tool                 | Visibility         | Notes                                                                                                   |
-| -------------------- | ------------------ | ------------------------------------------------------------------------------------------------------- |
-| Declared `queries`   | `["model", "app"]` | `readOnlyHint: true`                                                                                    |
-| Declared `operators` | `["model"]`        | Registered only when `!session.readOnly`                                                                |
-| `save`               | `["model"]`        | Registered only when `!session.readOnly`                                                                |
-| `load_bundle`        | `["model"]`        | In-place live sync to a new Bundle CID (`force?: boolean` required when unsaved edits or a draft exist) |
-| `set_citations`      | `["model"]`        | Patch citations (`citations?: []`), panel (`panelOpen`), `picking`, `focus` (locator or ref), `scroll`  |
-| `get_view_state`     | `["model", "app"]` | `readOnlyHint: true`; registered only when `viewer.viewState` is declared                               |
-| `set_view_state`     | `["model", "app"]` | Updates non-dirty `viewState` (schema exposed under `state`); registered only when `viewState` declared |
-| `restore_draft`      | `["model"]`        | Registered only when `!session.readOnly && pendingDraft !== null`                                       |
-| `discard_draft`      | `["model"]`        | Registered only when `pendingDraft !== null`                                                            |
-| `session_state`      | `["app"]`          | `readOnlyHint: true`; returns `{ model, meta }`                                                         |
-| `close`              | `["app"]`          | Graceful close and `confirmedCid` submission                                                            |
-| `session_suspend`    | `["app"]`          | Internal host suspend hook                                                                              |
+| Tool               | Visibility         | Notes                                                                                                   |
+| ------------------ | ------------------ | ------------------------------------------------------------------------------------------------------- |
+| Declared `queries` | `["model", "app"]` | `readOnlyHint: true`                                                                                    |
+| `set_citations`    | `["model"]`        | Patch citations (`citations?: []`), panel (`panelOpen`), `picking`, `focus` (locator or ref), `scroll`  |
+| `get_view_state`   | `["model", "app"]` | `readOnlyHint: true`; registered only when `viewer.viewState` is declared                               |
+| `set_view_state`   | `["model", "app"]` | Updates non-dirty `viewState` (schema exposed under `state`); registered only when `viewState` declared |
+| `session_state`    | `["app"]`          | `readOnlyHint: true`; returns `{ model, meta }`                                                         |
+| `close`            | `["app"]`          | Graceful session close                                                                                  |

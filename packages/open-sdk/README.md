@@ -22,16 +22,27 @@ CAS-protected namespace submission (`submit`).
 ## Derive and CAS Submit Model
 
 Under Kernel ABI 1.0, `@ipab/open-sdk` separates immutable content derivation
-from mutable namespace updates:
+from mutable namespace updates. Both `derive` and `submit` are injected by the
+application/host (via `createOpenSession`, `createEditorKernelApp`, or
+`runEditor`):
 
 1. **`apply(operator, input)`** — mutates the in-memory model, validates against
-   `editor.model`, bumps `revision`, and marks `dirty = true`.
-2. **`derive()`** — invokes `codec.save`, writes the new Bundle blocks via
-   `client.putBlock`, verifies the derived Bundle by reading it back via
-   `storage.openBundle`, and returns `{ status, bundleCid, baseCid, revision }`
-   without touching any namespace path.
-3. **`submit({ expectedBundleCid? })`** — auto-derives if needed and atomically
-   updates the configured namespace path via
-   `client.namespaceSet(path, cid, { expectedCid })`. A `409` CAS conflict
-   returns `{ status: "conflict", currentBundleCid }` while preserving
-   `dirty = true` and `derivedCid` so the caller can resolve or retry.
+   `editor.model`, bumps `revision`, clears any stale `derivedCid`, and marks
+   `dirty = true`.
+2. **`derive()`** — invokes the application-injected `derive` handler (for
+   example, packing the new Bundle into a CAR and uploading it via
+   `client.uploadCar`), verifies the derived Bundle by reading it back via
+   `storage.openBundle`, records `derivedCid`, and returns
+   `{ status, bundleCid, baseCid, revision }` without touching any namespace
+   path.
+3. **`submit({ expectedBundleCid?, signal? })`** — does **not** auto-derive:
+   when `dirty === true`, `derive()` must be called first (otherwise `submit()`
+   throws). It invokes the application-injected `submit` handler — typically
+   `createNamespaceSubmitHandler({ client, path, expectedHead, createNew? })`,
+   which atomically commits via `client.content.commit` with `expectedHead` and
+   `expect: { kind: "equal", cid: baseCid }` (or `{ kind: "absent" }` when
+   `createNew: true`). On CAS conflict (`409` / `content.headConflict` /
+   `content.pathConflict`), it returns
+   `{ status: "conflict", baseCid, bundleCid, revision, headCid, path, reason? }`
+   while preserving `dirty = true` and `derivedCid` so the caller can resolve or
+   retry.

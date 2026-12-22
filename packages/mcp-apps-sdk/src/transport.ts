@@ -101,6 +101,39 @@ function isJsonRpcResponse(
   );
 }
 
+const MAX_JSON_RPC_ID_BYTES = 1024;
+const MAX_JSON_RPC_ERROR_MESSAGE_BYTES = 512;
+
+function isOversizedJsonRpcId(id: JsonRpcId): boolean {
+  return (
+    typeof id === "string" &&
+    TEXT_ENCODER.encode(JSON.stringify(id)).byteLength > MAX_JSON_RPC_ID_BYTES
+  );
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (TEXT_ENCODER.encode(text).byteLength <= maxBytes) {
+    return text;
+  }
+  const ellipsis = "...";
+  const budget = Math.max(0, maxBytes - ellipsis.length);
+  let out = "";
+  let used = 0;
+  for (const ch of text) {
+    const chBytes = TEXT_ENCODER.encode(ch).byteLength;
+    if (used + chBytes > budget) {
+      break;
+    }
+    out += ch;
+    used += chBytes;
+  }
+  return `${out}${ellipsis}`;
+}
+
+function formatDiagnosticId(id: JsonRpcId): string {
+  return truncateUtf8(JSON.stringify(id), 128);
+}
+
 function encodeJsonRpcPayload(message: unknown): Payload {
   const bytes = TEXT_ENCODER.encode(JSON.stringify(message));
   if (bytes.byteLength > MAX_PAYLOAD_BYTES) {
@@ -116,16 +149,46 @@ function encodeJsonRpcError(
   code: number,
   message: string,
 ): Payload {
-  const safeMessage =
-    message.length > 512 ? `${message.slice(0, 509)}...` : message;
-  return encodeJsonRpcPayload({
-    jsonrpc: "2.0",
-    id,
-    error: {
-      code,
-      message: safeMessage,
-    },
-  });
+  const safeMessage = truncateUtf8(message, MAX_JSON_RPC_ERROR_MESSAGE_BYTES);
+  const primaryBytes = TEXT_ENCODER.encode(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      error: {
+        code,
+        message: safeMessage,
+      },
+    }),
+  );
+  if (primaryBytes.byteLength <= MAX_PAYLOAD_BYTES) {
+    return encodePayloadBytes(primaryBytes);
+  }
+  const fallbackBytes = TEXT_ENCODER.encode(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: null,
+      error: {
+        code,
+        message: safeMessage,
+      },
+    }),
+  );
+  if (fallbackBytes.byteLength <= MAX_PAYLOAD_BYTES) {
+    return encodePayloadBytes(fallbackBytes);
+  }
+  return encodePayloadBytes(
+    TEXT_ENCODER.encode(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code,
+          message:
+            "MCP error payload exceeded maximum Kernel ABI payload size.",
+        },
+      }),
+    ),
+  );
 }
 
 function decodeJsonPayload(
@@ -243,7 +306,7 @@ export function createMcpKernelApp(
           const entry = pending.get(key);
           if (!entry) {
             onDiagnostic(
-              `Dropping ${retiredIds.has(key) ? "late timed-out" : "unmatched"} JSON-RPC response for id=${JSON.stringify(message.id)}.`,
+              `Dropping ${retiredIds.has(key) ? "late timed-out" : "unmatched"} JSON-RPC response for id=${formatDiagnosticId(message.id)}.`,
             );
             return;
           }
@@ -254,7 +317,7 @@ export function createMcpKernelApp(
           const bytes = TEXT_ENCODER.encode(JSON.stringify(message));
           if (bytes.byteLength > MAX_PAYLOAD_BYTES) {
             onDiagnostic(
-              `MCP response for id=${JSON.stringify(message.id)} (${String(bytes.byteLength)} bytes) exceeded MAX_PAYLOAD_BYTES (${String(MAX_PAYLOAD_BYTES)}).`,
+              `MCP response for id=${formatDiagnosticId(message.id)} (${String(bytes.byteLength)} bytes) exceeded MAX_PAYLOAD_BYTES (${String(MAX_PAYLOAD_BYTES)}).`,
             );
             entry.resolve(
               encodeJsonRpcError(
@@ -428,6 +491,13 @@ export function createMcpKernelApp(
       }
 
       const message = decoded.value;
+      if (isOversizedJsonRpcId(message.id)) {
+        return encodeJsonRpcError(
+          null,
+          -32600,
+          `Invalid Request: JSON-RPC request id exceeds maximum allowed size (${String(MAX_JSON_RPC_ID_BYTES)} bytes).`,
+        );
+      }
       const key = formatRequestKey(message.id);
 
       if (state !== "running" || ctx.signal.aborted) {

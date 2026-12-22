@@ -45,8 +45,8 @@ await runWebApp({
 
 ## Kernel ABI 1.0.0 Control Protocol
 
-`createWebKernelApp(options)` returns a `KernelApp` (`start`, `request`, `stop`)
-and `runWebApp(options)` delegates directly to `runKernelApp(...)` from
+`createWebKernelApp(options)` returns a `KernelApp` (`request`, `stop`) and
+`runWebApp(options)` delegates directly to `runKernelApp(...)` from
 `@ipab/app-sdk`:
 
 - **`{"op":"web.start"}`** binds `127.0.0.1:0` (idempotent if already running)

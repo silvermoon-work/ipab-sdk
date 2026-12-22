@@ -706,5 +706,68 @@ describe(
         encodeJson({ jsonrpc: "2.0", method: "notifications/initialized" }),
       );
     });
+
+    it("handles 65450-byte ASCII id boundary without hanging and serves subsequent normal requests", async () => {
+      const { ctx } = createFakeContext();
+      const mcpApp = defineMcpApp({
+        serverInfo: { name: "id-boundary-mcp", version: "0.2.0" },
+        views: [],
+        tools: [
+          {
+            name: "echo",
+            description: "x".repeat(400),
+            inputSchema: z.object({}),
+            handler: () => ({ content: [{ type: "text", text: "ok" }] }),
+          },
+        ],
+      });
+      const app = createMcpKernelApp({ mcpApp });
+      await initializeMcp(app, ctx);
+
+      // 65,450-byte ASCII id produces a 65,497-byte tools/list request (< 65,536 MAX_PAYLOAD_BYTES)
+      const hugeId = "a".repeat(65_450);
+      const hugeIdPayload = encodeJson({
+        jsonrpc: "2.0",
+        id: hugeId,
+        method: "tools/list",
+      });
+      const hugeIdBytes = Buffer.from(hugeIdPayload.data, "base64").byteLength;
+      expect(hugeIdBytes).toBeLessThanOrEqual(MAX_PAYLOAD_BYTES);
+
+      const hugeIdReplyPayload = await app.request(ctx, hugeIdPayload);
+      expect(
+        Buffer.from(hugeIdReplyPayload.data, "base64").byteLength,
+      ).toBeLessThanOrEqual(MAX_PAYLOAD_BYTES);
+      const hugeIdReply = decodeJson(hugeIdReplyPayload);
+      expect(hugeIdReply.id).toBeNull();
+      expect((hugeIdReply.error as { code: number }).code).toBe(-32600);
+
+      // Malformed request (missing method) carrying a 65,450-byte id also safely falls back to id: null
+      const malformedHugeIdPayload = await app.request(
+        ctx,
+        encodeJson({ jsonrpc: "2.0", id: hugeId }),
+      );
+      expect(
+        Buffer.from(malformedHugeIdPayload.data, "base64").byteLength,
+      ).toBeLessThanOrEqual(MAX_PAYLOAD_BYTES);
+      const malformedHugeId = decodeJson(malformedHugeIdPayload);
+      expect(malformedHugeId.id).toBeNull();
+      expect((malformedHugeId.error as { code: number }).code).toBe(-32600);
+
+      // Subsequent normal request on the same app succeeds cleanly
+      const followUp = decodeJson(
+        await app.request(
+          ctx,
+          encodeJson({ jsonrpc: "2.0", id: 200, method: "tools/list" }),
+        ),
+      );
+      expect(followUp.id).toBe(200);
+      expect(followUp.error).toBeUndefined();
+      expect(
+        (followUp.result as { tools: Array<{ name: string }> }).tools[0]?.name,
+      ).toBe("echo");
+
+      await app.stop?.(ctx);
+    });
   },
 );

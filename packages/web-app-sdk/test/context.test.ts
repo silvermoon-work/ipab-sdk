@@ -273,6 +273,103 @@ describe(
       }
     });
 
+    it("does not exceed MAX_PAYLOAD_BYTES on oversized unknown op and serves subsequent web.start", async () => {
+      const ctx = createCtx();
+      const app = createWebKernelApp({
+        frontendRoot: "web",
+        readAsset: () =>
+          Promise.resolve(Readable.from([Buffer.from("<h1>Recovered</h1>")])),
+        handlers: {},
+      });
+      activeApps.push(app);
+
+      // Near-64KiB op string would overflow MAX_PAYLOAD_BYTES if echoed verbatim
+      const hugeOp = "x".repeat(65_480);
+      const rawReply = await app.request(
+        ctx,
+        encodePayloadBytes(
+          new TextEncoder().encode(JSON.stringify({ op: hugeOp })),
+        ),
+      );
+      expect(
+        Buffer.from(rawReply.data, "base64").byteLength,
+      ).toBeLessThanOrEqual(65_536);
+      const decoded = JSON.parse(
+        Buffer.from(rawReply.data, "base64").toString("utf8"),
+      ) as WebStartResponse;
+      expect(decoded.ok).toBe(false);
+      if (!decoded.ok) {
+        expect(decoded.error.code).toBe("UNSUPPORTED_OP");
+      }
+
+      // Subsequent normal web.start still succeeds on the same app
+      const started = await sendControl(
+        app,
+        ctx,
+        JSON.stringify({ op: "web.start" }),
+      );
+      expect(started.ok).toBe(true);
+      if (started.ok) {
+        const res = await fetch(new URL("frame/index.html", started.url));
+        expect(res.status).toBe(200);
+        expect(await res.text()).toBe("<h1>Recovered</h1>");
+      }
+    });
+
+    it("releases port on onListening failure, returns consistent START_FAILED to concurrent callers, and allows clean retry", async () => {
+      const ctx = createCtx();
+      let shouldFail = true;
+      const observedUrls: string[] = [];
+
+      const app = createWebKernelApp({
+        frontendRoot: "web",
+        readAsset: () =>
+          Promise.resolve(Readable.from([Buffer.from("<h1>Retry OK</h1>")])),
+        handlers: {},
+        onListening: (url) => {
+          observedUrls.push(url);
+          if (shouldFail) {
+            throw new Error("onListening boom");
+          }
+        },
+      });
+      activeApps.push(app);
+
+      // Concurrent web.start calls must all observe consistent START_FAILED
+      const [first, second] = await Promise.all([
+        sendControl(app, ctx, JSON.stringify({ op: "web.start" })),
+        sendControl(app, ctx, JSON.stringify({ op: "web.start" })),
+      ]);
+      expect(first.ok).toBe(false);
+      expect(second.ok).toBe(false);
+      if (!first.ok && !second.ok) {
+        expect(first.error.code).toBe("START_FAILED");
+        expect(first.error.message).toContain("onListening boom");
+        expect(second.error.code).toBe("START_FAILED");
+        expect(second.error.message).toContain("onListening boom");
+      }
+      expect(observedUrls).toHaveLength(1);
+      const leakedUrl = observedUrls[0]!;
+
+      // The failed server's port must have been closed/released
+      await expect(fetch(leakedUrl)).rejects.toThrow();
+
+      // Retry after fixing onListening starts a fresh server and serves HTTP
+      shouldFail = false;
+      const retried = await sendControl(
+        app,
+        ctx,
+        JSON.stringify({ op: "web.start" }),
+      );
+      expect(retried.ok).toBe(true);
+      if (retried.ok) {
+        expect(observedUrls).toHaveLength(2);
+        const res = await fetch(new URL("frame/index.html", retried.url));
+        expect(res.status).toBe(200);
+        expect(await res.text()).toBe("<h1>Retry OK</h1>");
+      }
+    });
+
     it("runWebApp delegates to runKernelApp and rejects when IPAB_KERNEL_SOCKET is unset", async () => {
       const prev = process.env.IPAB_KERNEL_SOCKET;
       delete process.env.IPAB_KERNEL_SOCKET;

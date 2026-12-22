@@ -938,8 +938,49 @@ async function startWebHttpServer(
   };
 }
 
+const MAX_CONTROL_ERROR_MESSAGE_BYTES = 512;
+const MAX_CONTROL_OP_ECHO_BYTES = 64;
+
+function truncateControlUtf8(text: string, maxBytes: number): string {
+  if (UTF8_ENCODER.encode(text).byteLength <= maxBytes) {
+    return text;
+  }
+  const ellipsis = "...";
+  const budget = Math.max(0, maxBytes - ellipsis.length);
+  let out = "";
+  let used = 0;
+  for (const ch of text) {
+    const chBytes = UTF8_ENCODER.encode(ch).byteLength;
+    if (used + chBytes > budget) {
+      break;
+    }
+    out += ch;
+    used += chBytes;
+  }
+  return `${out}${ellipsis}`;
+}
+
 function encodeControlResponse(response: WebStartResponse): Payload {
-  return encodePayloadBytes(UTF8_ENCODER.encode(JSON.stringify(response)));
+  const safeResponse: WebStartResponse = response.ok
+    ? response
+    : {
+        ok: false,
+        error: {
+          code: response.error.code,
+          message: truncateControlUtf8(
+            response.error.message,
+            MAX_CONTROL_ERROR_MESSAGE_BYTES,
+          ),
+        },
+      };
+  return encodePayloadBytes(UTF8_ENCODER.encode(JSON.stringify(safeResponse)));
+}
+
+class WebAppClosingError extends Error {
+  constructor() {
+    super("Web app is closing or closed");
+    this.name = "WebAppClosingError";
+  }
 }
 
 function decodeControlRequest(payload: Payload): unknown {
@@ -979,8 +1020,9 @@ export function createWebKernelApp(
       return { ok: true, url: handle.url };
     }
     if (state === "starting" && startPromise) {
+      const inFlight = startPromise;
       try {
-        const started = await startPromise;
+        const started = await inFlight;
         if (getState() !== "running") {
           return {
             ok: false,
@@ -992,6 +1034,19 @@ export function createWebKernelApp(
         }
         return { ok: true, url: started.url };
       } catch (error) {
+        if (
+          error instanceof WebAppClosingError ||
+          getState() === "closing" ||
+          getState() === "closed"
+        ) {
+          return {
+            ok: false,
+            error: {
+              code: "CLOSING",
+              message: "Web app is closing or closed",
+            },
+          };
+        }
         return {
           ok: false,
           error: {
@@ -1043,17 +1098,45 @@ export function createWebKernelApp(
     }
 
     state = "starting";
-    const launching = startWebHttpServer(options, validated, reader, () => {
-      if (state === "running") {
-        handle = undefined;
-        state = "idle";
+    const launching = (async (): Promise<WebHttpServerHandle> => {
+      let started: WebHttpServerHandle | undefined;
+      try {
+        started = await startWebHttpServer(options, validated, reader, () => {
+          if (state === "running" && handle === started) {
+            handle = undefined;
+            state = "idle";
+          }
+        });
+        if (getState() !== "starting") {
+          throw new WebAppClosingError();
+        }
+        options.onListening?.(started.url);
+        if (getState() !== "starting") {
+          throw new WebAppClosingError();
+        }
+        handle = started;
+        state = "running";
+        if (
+          options.openBrowser === true &&
+          !parsed.restArgv.includes("--no-open")
+        ) {
+          openBrowser(started.url, options.onDiagnostic ?? (() => {}));
+        }
+        return started;
+      } catch (error) {
+        if (started) {
+          await started.close().catch(() => {});
+        }
+        if (getState() === "starting") {
+          state = "idle";
+        }
+        throw error;
       }
-    });
+    })();
     startPromise = launching;
     try {
       const started = await launching;
-      if (getState() !== "starting") {
-        await started.close().catch(() => {});
+      if (getState() !== "running") {
         return {
           ok: false,
           error: {
@@ -1062,19 +1145,20 @@ export function createWebKernelApp(
           },
         };
       }
-      handle = started;
-      state = "running";
-      options.onListening?.(started.url);
-      if (
-        options.openBrowser === true &&
-        !parsed.restArgv.includes("--no-open")
-      ) {
-        openBrowser(started.url, options.onDiagnostic ?? (() => {}));
-      }
       return { ok: true, url: started.url };
     } catch (error) {
-      if (state === "starting") {
-        state = "idle";
+      if (
+        error instanceof WebAppClosingError ||
+        getState() === "closing" ||
+        getState() === "closed"
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: "CLOSING",
+            message: "Web app is closing or closed",
+          },
+        };
       }
       return {
         ok: false,
@@ -1121,11 +1205,15 @@ export function createWebKernelApp(
       }
       const op = (decoded as { readonly op?: unknown }).op;
       if (op !== "web.start") {
+        const safeOp = truncateControlUtf8(
+          String(op),
+          MAX_CONTROL_OP_ECHO_BYTES,
+        );
         return encodeControlResponse({
           ok: false,
           error: {
             code: "UNSUPPORTED_OP",
-            message: `Unsupported control operation: ${String(op)}`,
+            message: `Unsupported control operation: ${safeOp}`,
           },
         });
       }
@@ -1142,7 +1230,7 @@ export function createWebKernelApp(
       try {
         if (inFlight) {
           const started = await inFlight.catch(() => undefined);
-          if (started) {
+          if (started && started !== currentHandle) {
             await started.close();
           }
         }

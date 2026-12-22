@@ -1,14 +1,15 @@
 # @ipab/mcp-apps-sdk
 
 Layer 1 zero-port MCP Apps SDK and pure browser view client for IPAB
-applications. Requires Node.js >=22.20.0. Built on top of Layer 0
+applications running on Kernel ABI 1.0.0. Requires Node.js >=22.20.0. Built on
+top of Layer 0
 [`@ipab/app-sdk`](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/app-sdk/README.md),
-it connects an official `McpServer` over the zero-port `ipab.mcp` IPC channel
-instead of opening local HTTP ports, and provides a zero-dependency browser
-client for sandboxed `ui://` views (rendered in MCP Agent Hosts via
-`Session Shell` or in the system browser via the Daemon local browser pseudo
-Agent Host). For Open document workflows (models, transactions, checkpoints,
-finish/cancel), build on Layer 2
+it connects an official `McpServer` directly over `KernelApp`
+(`request`/`notify`/`stop` + `ctx.emit`) instead of opening local HTTP ports,
+and provides a zero-dependency browser client for sandboxed `ui://` views. For
+read-only document viewers, build on
+[`@ipab/viewer-sdk`](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/viewer-sdk/README.md);
+for Open document workflows (editing, derive, submit), build on
 [`@ipab/open-sdk`](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/open-sdk/README.md);
 for standalone non-MCP local Web Apps, use
 [`@ipab/web-app-sdk`](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/web-app-sdk/README.md).
@@ -107,12 +108,14 @@ UTF-8. Provide a custom `renderHtml` to override or generate HTML dynamically.
 ## Exports
 
 - `@ipab/mcp-apps-sdk`: server-side MCP Apps SDK (`defineMcpApp`,
-  `createMcpAppServer`, `startMcpApp`, `createAppAssetReader`,
-  `normalizeAssetPath`, `normalizeAssetRoot`, `createIpabChannelTransport`,
+  `createMcpAppServer`, `createMcpKernelApp`, `startMcpApp`,
+  `createAppAssetReader`, `validateAppCid`, `parseAppCidFromArgv`,
+  `readBoundedStream`, `normalizeAssetPath`, `normalizeAssetRoot`,
   `hasMcpAppsUiCapability`, `normalizeCsp`) and protocol constants
   (`DEFAULT_MCP_APP_ASSET_ROOT`, `MCP_APPS_PROTOCOL_VERSION`,
-  `MCP_APPS_EXTENSION_ID`, `MCP_APPS_MIME_TYPE`, `IPAB_MCP_CHANNEL_NAME`,
-  `MAX_MCP_APP_ASSET_BYTES`).
+  `MCP_APPS_EXTENSION_ID`, `MCP_APPS_MIME_TYPE`, `MAX_MCP_APP_ASSET_BYTES`,
+  `DEFAULT_MCP_REQUEST_TIMEOUT_MS`, `MAX_MCP_CONCURRENT_REQUESTS`,
+  `DEFAULT_MCP_SHUTDOWN_TIMEOUT_MS`).
 - `@ipab/mcp-apps-sdk/view`: zero-dependency browser view client
   (`connectMcpAppView`, `McpAppRpcError`, `MCP_APPS_PROTOCOL_VERSION`) for
   sandboxed MCP App iframes.
@@ -157,8 +160,7 @@ const mcpApp = defineMcpApp({
   ],
 });
 
-const running = await startMcpApp({ mcpApp });
-await running.closed;
+await startMcpApp({ mcpApp });
 ```
 
 ### Browser View (`@ipab/mcp-apps-sdk/view`)

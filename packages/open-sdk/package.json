@@ -1,6 +1,6 @@
 {
   "name": "@ipab/open-sdk",
-  "version": "0.1.0",
+  "version": "0.2.0-rc.0",
   "private": false,
   "type": "module",
   "description": "IPAB Open document domain framework built on @ipab/app-sdk and @ipab/mcp-apps-sdk.",
@@ -75,16 +75,20 @@
     "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
   },
   "dependencies": {
-    "@ipab/app-sdk": "0.1.0",
+    "@ipab/app-sdk": "workspace:*",
     "@ipab/bundle": "catalog:",
     "@ipab/mcp-apps-sdk": "workspace:*",
+    "@ipab/viewer-sdk": "workspace:*",
     "@modelcontextprotocol/sdk": "catalog:",
     "multiformats": "catalog:",
     "zod": "catalog:"
   },
   "devDependencies": {
+    "@ipab/kernel": "catalog:",
+    "@ipab/kernel-client": "catalog:",
     "@types/node": "catalog:",
     "@vitest/coverage-v8": "catalog:",
+    "esbuild": "catalog:",
     "jsdom": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"

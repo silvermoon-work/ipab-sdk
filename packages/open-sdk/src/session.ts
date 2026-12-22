@@ -1,12 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
-import { IpabAbiError } from "@ipab/app-sdk";
 import { encodeSchema, safePath } from "@ipab/bundle/data";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import {
-  cloneToolArguments,
-  cloneToolResult,
-  operatorEnvelope,
-} from "./tool-data.js";
+import { CID } from "multiformats/cid";
 import {
   isOpenSavePatch,
   supportedTypes,
@@ -17,144 +12,125 @@ import {
   type OpenOperationOptions,
   type OpenSavePatch,
 } from "./declarations.js";
+import type { OpenStorage } from "./host.js";
 import { pathsConflict, validateCardPreviewPath } from "./preview.js";
 import {
-  registerPrepareOpenSessionShutdown,
-  type OpenSessionShutdownPrepareResult,
-} from "./shutdown-internal.js";
-import type {
-  OpenDraftSaveResult,
-  OpenPendingDraftInfo,
-  OpenTargetHostSaveResult,
-} from "./host.js";
-
-const SHUTDOWN_UNSAVED_CHANGES_REASON =
-  "存在未保存修改且当前运行环境不支持本机草稿暂存；请回到应用内显式保存或放弃修改后再关闭。";
-const SHUTDOWN_ABORTED_REASON = "协商退出已取消。";
-
-function isAborted(signal: AbortSignal): boolean {
-  return signal.aborted;
-}
-
-function isAbortError(error: unknown): boolean {
-  if (error instanceof IpabAbiError && error.code === "OPERATION_ABORTED") {
-    return true;
-  }
-  return error instanceof Error && error.name === "AbortError";
-}
-
-function formatDraftSaveFailedReason(error: unknown): string {
-  const raw =
-    error instanceof Error
-      ? error.message.trim()
-      : typeof error === "string"
-        ? error.trim()
-        : "";
-  const summary = raw.length > 0 ? raw.slice(0, 512) : "未知错误";
-  return `存在未保存修改且本机草稿暂存失败（${summary}），已取消关闭以防数据丢失；请回到应用内手动保存或处理。`;
-}
-
-export interface OpenTargetInfo {
-  readonly uri: string;
-  readonly writable: boolean;
-  readonly baseCid: string;
-}
-
-export type OpenPendingDraft = OpenPendingDraftInfo;
+  cloneToolArguments,
+  cloneToolResult,
+  operatorEnvelope,
+} from "./tool-data.js";
 
 export type OpenSessionStatus = "open" | "closing" | "closed" | "aborted";
 
-/** Result of the sole confirmation action `save`. */
-export type OpenSaveResult =
+export interface OpenDeriveContext {
+  readonly baseCid: string;
+  readonly patch: OpenSavePatch;
+  readonly bundle: OpenBundleReader;
+  readonly signal?: AbortSignal;
+}
+
+export type OpenDeriveHandler = (
+  ctx: OpenDeriveContext,
+) => Promise<{ readonly bundleCid: string }>;
+
+export interface OpenSubmitContext {
+  readonly baseCid: string;
+  readonly bundleCid: string;
+  readonly signal?: AbortSignal;
+}
+
+export type OpenSubmitResult =
   | {
-      readonly status: "saved";
+      readonly status: "submitted";
       readonly bundleCid: string;
+      readonly headCid?: string | null;
+      readonly path?: string | null;
+    }
+  | {
+      readonly status: "conflict";
+      readonly baseCid: string;
+      readonly bundleCid: string;
+      readonly headCid?: string | null;
+      readonly path?: string | null;
+      readonly reason?: string;
+    };
+
+export type OpenSubmitHandler = (
+  ctx: OpenSubmitContext,
+) => Promise<OpenSubmitResult>;
+
+export interface OpenApplyOptions extends OpenOperationOptions {
+  /** Optional optimistic-concurrency guard against the current in-process model revision. */
+  readonly expectedRevision?: number;
+}
+
+export type OpenDeriveResult =
+  | {
+      readonly status: "derived";
+      readonly bundleCid: string;
+      readonly baseCid: string;
       readonly revision: number;
-      /** Non-null when atomically CAS-written to a writable Swarm Target URI; null for a local Checkpoint. */
-      readonly uri: string | null;
     }
   | {
       readonly status: "unchanged";
       readonly bundleCid: string;
-      readonly revision: number;
-      readonly uri: string | null;
-    }
-  | {
-      /** Returned only when CAS write-back to a writable Target URI detects a remote update; confirmedCid is not advanced. */
-      readonly status: "conflict";
-      readonly uri: string;
       readonly baseCid: string;
-      readonly localCid: string;
-      readonly remoteCid: string | null;
       readonly revision: number;
     };
 
-/** Terminal outcome of a read-only Viewer session. */
-export type ViewerSessionOutcome =
+export interface OpenSubmitOptions extends OpenOperationOptions {
+  /** Optional guard verifying the derived Bundle CID being submitted. */
+  readonly expectedBundleCid?: string;
+}
+
+export type OpenSubmitOutcome =
   | {
-      readonly status: "closed";
-      /** The original immutable input Bundle CID submitted on close. */
+      readonly status: "submitted";
       readonly bundleCid: string;
+      readonly baseCid: string;
+      readonly revision: number;
+      readonly headCid: string | null;
+      readonly path: string | null;
     }
   | {
-      /** Aborted via SIGINT/SIGTERM, AbortSignal, or fatal error; no outputCid submitted. */
-      readonly status: "aborted";
+      readonly status: "unchanged";
+      readonly bundleCid: string;
+      readonly baseCid: string;
+      readonly revision: number;
+      readonly headCid: string | null;
+      readonly path: string | null;
+    }
+  | {
+      readonly status: "conflict";
+      readonly baseCid: string;
+      readonly bundleCid: string;
+      readonly revision: number;
+      readonly headCid: string | null;
+      readonly path: string | null;
+      readonly reason?: string;
     };
 
-/** Minimal read-only bundle identity exposed to Viewer Views. */
-export interface ViewerBundleInfo {
-  readonly cid: string;
-  readonly typeCid: string;
-  readonly title?: string;
-  readonly description?: string;
-}
-
-/** Read-only session metadata exposed to Viewer Views (excludes dirty, confirmedCid, and pendingDraft). */
-export interface ViewerSessionMeta {
-  readonly status: OpenSessionStatus;
-  readonly bundle: ViewerBundleInfo;
-}
-
-/** Terminal outcome of an Open session. */
 export type OpenSessionOutcome =
   | {
       readonly status: "closed";
-      /** Authoritative outputCid: the last confirmed Checkpoint CID, or inputCid if never saved. */
-      readonly bundleCid: string;
+      readonly baseCid: string;
+      readonly derivedCid: string | null;
       readonly revision: number;
+      readonly dirty: boolean;
     }
   | {
-      /** Aborted via SIGINT/SIGTERM, AbortSignal, or fatal error; no outputCid submitted. */
       readonly status: "aborted";
     };
 
-/** Result of queue-atomic graceful shutdown negotiation on an OpenSession. */
-export type OpenSessionShutdownResult =
-  | {
-      readonly status: "closed";
-      /** Authoritative outputCid: the last confirmed Checkpoint CID (or inputCid), never a draftCid. */
-      readonly bundleCid: string;
-      readonly revision: number;
-      readonly draftSuspended: boolean;
-    }
-  | {
-      readonly status: "rejected";
-      readonly code: "UNSAVED_CHANGES" | "DRAFT_SAVE_FAILED" | "ABORTED";
-      readonly reason: string;
-    };
-
-/** Alias for OpenSessionShutdownResult. */
-export type OpenShutdownNegotiationOutcome = OpenSessionShutdownResult;
-
-/** Read-only session metadata exposed to Views and MCP tools. */
 export interface OpenSessionMeta {
+  readonly baseCid: string;
   readonly revision: number;
-  readonly confirmedCid: string;
   readonly dirty: boolean;
+  readonly derivedCid: string | null;
   readonly readOnly: boolean;
+  readonly canDerive: boolean;
+  readonly canSubmit: boolean;
   readonly status: OpenSessionStatus;
-  readonly target: OpenTargetInfo | null;
-  readonly pendingDraft: OpenPendingDraft | null;
 }
 
 export interface OpenSessionState<Model = unknown> {
@@ -162,116 +138,25 @@ export interface OpenSessionState<Model = unknown> {
   readonly meta: OpenSessionMeta;
 }
 
-export interface OpenSessionApplyResult<Model> {
-  readonly state: OpenSessionState<Model>;
-  readonly result: CallToolResult;
-}
-
-export interface OpenSessionReport {
-  readonly sequence: number;
-  readonly revision: number;
-  readonly status: OpenSessionStatus;
-  readonly inputCid: string;
-  readonly confirmedCid: string;
-  readonly dirty: boolean;
-  readonly changedFromInput: boolean;
-  readonly targetBaseCid: string | null;
-  readonly outcome?: OpenSessionOutcome;
-}
-
-export interface OpenSaveOptions extends OpenOperationOptions {
-  readonly expectCid?: string;
-}
-
-/** Ports implemented by a host adapter; the session never accesses a CLI or Store directly. */
-export interface OpenStorage {
-  open(
-    bundleCid: string,
-    options: OpenOperationOptions,
-  ): Promise<OpenBundleReader>;
-  /** Derive from baseCid, preserving every file absent from the patch; retain before resolving. */
-  save(
-    options: OpenOperationOptions & {
-      readonly baseCid: string;
-      readonly files: OpenFilePatch;
-      readonly previewPath?: string;
-    },
-  ): Promise<string>;
-  /** Authoritative host result submission. */
-  submit(bundleCid: string, options: OpenOperationOptions): Promise<void>;
-  /** Optional typed session metadata reporting to the trusted host. */
-  reportOpenSession?(
-    report: OpenSessionReport,
-    options?: OpenOperationOptions,
-  ): Promise<void>;
-  /** Optional target URI metadata for sessions opened from a Swarm path URI or local source. */
-  getOpenTarget?(
-    options?: OpenOperationOptions,
-  ): Promise<OpenTargetInfo | null>;
-  /** Optional atomic CAS write-back to the session's bound writable target URI. */
-  saveOpenTarget?(
-    options: OpenOperationOptions & {
-      readonly cid: string;
-      readonly expectCid: string;
-    },
-  ): Promise<OpenTargetHostSaveResult>;
-  /** Optional internal draft persistence invoked only during host-initiated suspend. */
-  saveOpenDraft?(
-    options: OpenOperationOptions & {
-      readonly baseCid: string;
-      readonly draftCid: string;
-      readonly revision: number;
-    },
-  ): Promise<OpenDraftSaveResult>;
-  /** Optional pending draft lookup on session open. */
-  getOpenDraft?(
-    options?: OpenOperationOptions,
-  ): Promise<OpenPendingDraft | null>;
-  /** Optional pending draft removal. */
-  clearOpenDraft?(options?: OpenOperationOptions): Promise<void>;
-}
-
 export interface OpenSession<Model = unknown> {
-  readonly editor: EditorDefinition<Model>;
-  readonly codec: BundleCodec<Model, OpenFilePatch | OpenSavePatch>;
-  readonly bundle: OpenBundleReader;
-  readonly target: OpenTargetInfo | null;
-  readonly pendingDraft: OpenPendingDraft | null;
-  readonly model: Model;
-  readonly revision: number;
-  readonly confirmedCid: string;
-  readonly dirty: boolean;
-  readonly readOnly: boolean;
-  readonly status: OpenSessionStatus;
+  readonly model: Readonly<Model>;
+  readonly meta: OpenSessionMeta;
+  readonly state: OpenSessionState<Model>;
   readonly closed: Promise<OpenSessionOutcome>;
-  state(): OpenSessionState<Model>;
+  subscribe(listener: (state: OpenSessionState<Model>) => void): () => void;
   query(
     name: string,
     input: unknown,
-    signal?: AbortSignal,
+    options?: OpenOperationOptions,
   ): Promise<CallToolResult>;
   apply(
     name: string,
     input: unknown,
-    signal?: AbortSignal,
-  ): Promise<OpenSessionApplyResult<Model>>;
-  subscribe(listener: (state: OpenSessionState<Model>) => void): () => void;
-  save(options?: OpenSaveOptions): Promise<OpenSaveResult>;
-  close(options?: OpenOperationOptions): Promise<OpenSessionOutcome>;
-  /** Internal host-initiated passive suspend: persists dirty draft if supported, then submits confirmedCid. */
-  suspendAndClose(options?: OpenOperationOptions): Promise<OpenSessionOutcome>;
-  /** Queue-atomic graceful shutdown negotiation: preserves pendingDraft on clean close, hot-exits dirty edits when supported, or safely rejects. */
-  negotiateShutdown(
-    options?: OpenOperationOptions,
-  ): Promise<OpenSessionShutdownResult>;
-  /** Internal draft restore: loads pendingDraft.draftCid via codec.load without advancing confirmedCid. */
-  restoreDraft(
-    options?: OpenOperationOptions,
-  ): Promise<OpenSessionState<Model>>;
-  /** Internal draft discard: clears pendingDraft via host storage if supported. */
-  discardDraft(
-    options?: OpenOperationOptions,
-  ): Promise<OpenSessionState<Model>>;
+    options?: OpenApplyOptions,
+  ): Promise<CallToolResult>;
+  derive(options?: OpenOperationOptions): Promise<OpenDeriveResult>;
+  submit(options?: OpenSubmitOptions): Promise<OpenSubmitOutcome>;
+  close(): Promise<OpenSessionOutcome>;
   abort(): Promise<OpenSessionOutcome>;
 }
 
@@ -279,1007 +164,549 @@ export interface CreateOpenSessionOptions<Model> {
   readonly editor: EditorDefinition<Model>;
   readonly bundleCid: string;
   readonly storage: OpenStorage;
-  /** Trusted host-managed identity. Omit when unavailable; never synthesize an ID. */
+  /** Optional host-managed session identity surfaced in OpenQueryContext. */
   readonly sessionId?: string;
+  /** Force read-only mode even when codec.save or derive/submit are supplied. */
   readonly readOnly?: boolean;
+  /** Explicit Bundle derivation handler (CAR build + uploadCar). */
+  readonly derive?: OpenDeriveHandler;
+  /** Optional explicit namespace submit handler (CAS content.commit). */
+  readonly submit?: OpenSubmitHandler;
   readonly signal?: AbortSignal;
-  readonly onDiagnostic?: (message: string) => void;
 }
 
-/** Stop waiting even when a queued snapshot or a running author callback cannot stop. */
-async function waitForQuery(
-  task: Promise<CallToolResult>,
-  signal: AbortSignal,
-): Promise<CallToolResult> {
-  let cancel!: () => void;
-  const cancelled = new Promise<void>((resolve) => {
-    cancel = () => {
-      resolve();
+function linkAbortSignals(...signals: readonly (AbortSignal | undefined)[]): {
+  readonly signal: AbortSignal;
+  dispose(): void;
+} {
+  const controller = new AbortController();
+  const cleanups: (() => void)[] = [];
+  for (const source of signals) {
+    if (!source) continue;
+    if (source.aborted) {
+      controller.abort(source.reason);
+      return { signal: controller.signal, dispose: () => {} };
+    }
+    const onAbort = (): void => {
+      controller.abort(source.reason);
     };
-  });
-  signal.addEventListener("abort", cancel, { once: true });
-  try {
-    const result = await Promise.race([task, cancelled]);
-    if (result === undefined) signal.throwIfAborted();
-    return task;
-  } finally {
-    signal.removeEventListener("abort", cancel);
+    source.addEventListener("abort", onAbort, { once: true });
+    cleanups.push(() => {
+      source.removeEventListener("abort", onAbort);
+    });
   }
+  return {
+    signal: controller.signal,
+    dispose(): void {
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
+    },
+  };
 }
 
-/** Serialize writes and query snapshots, not asynchronous query handlers. */
+function normalizeSavePatch(
+  raw: OpenFilePatch | OpenSavePatch,
+  currentManifestPreview: string | undefined,
+): OpenSavePatch {
+  const files: OpenFilePatch = isOpenSavePatch(raw) ? raw.files : raw;
+  const previewPath = isOpenSavePatch(raw) ? raw.previewPath : undefined;
+
+  const normalizedFiles: Record<string, Uint8Array> = {};
+  for (const [key, value] of Object.entries(files)) {
+    if (!(value instanceof Uint8Array)) {
+      throw new Error(`Save patch entry "${key}" must be a Uint8Array`);
+    }
+    const normalizedPath = safePath(key);
+    if (
+      pathsConflict(normalizedPath, ".bundle.yaml") ||
+      pathsConflict(normalizedPath, ".bundle-ignore")
+    ) {
+      throw new Error(
+        `Save patch cannot overwrite reserved bundle path "${normalizedPath}"`,
+      );
+    }
+    if (Object.hasOwn(normalizedFiles, normalizedPath)) {
+      throw new Error(
+        `Duplicate normalized save patch path "${normalizedPath}"`,
+      );
+    }
+    Object.defineProperty(normalizedFiles, normalizedPath, {
+      value: new Uint8Array(value),
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  let normalizedPreviewPath: string | undefined;
+  if (previewPath !== undefined) {
+    normalizedPreviewPath = validateCardPreviewPath(previewPath);
+    if (
+      currentManifestPreview !== undefined &&
+      currentManifestPreview !== normalizedPreviewPath
+    ) {
+      throw new Error(
+        `Cannot change existing manifest.preview "${currentManifestPreview}" to "${normalizedPreviewPath}"`,
+      );
+    }
+    if (!Object.hasOwn(normalizedFiles, normalizedPreviewPath)) {
+      throw new Error(
+        `Save patch declares previewPath "${normalizedPreviewPath}" without providing that file`,
+      );
+    }
+  }
+
+  return Object.freeze({
+    files: Object.freeze(normalizedFiles),
+    ...(normalizedPreviewPath !== undefined
+      ? { previewPath: normalizedPreviewPath }
+      : {}),
+  });
+}
+
+async function findCodec<Model>(
+  editor: EditorDefinition<Model>,
+  typeCid: string,
+): Promise<BundleCodec<Model, OpenFilePatch | OpenSavePatch> | undefined> {
+  for (const codec of editor.codecs) {
+    const encoded = await encodeSchema(codec.type);
+    if (encoded.cid.toString() === typeCid) {
+      return codec;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Create an in-process Editor session with serialized write execution and
+ * explicit separation between `apply`, `derive`, and `submit`.
+ */
 export async function createOpenSession<Model>(
   options: CreateOpenSessionOptions<Model>,
 ): Promise<OpenSession<Model>> {
-  options.signal?.throwIfAborted();
-  if (
-    options.sessionId !== undefined &&
-    (typeof options.sessionId !== "string" || !options.sessionId.trim())
-  ) {
+  const { editor, storage } = options;
+  CID.parse(options.bundleCid);
+
+  const initialBundle = await storage.openBundle(
+    options.bundleCid,
+    options.signal !== undefined ? { signal: options.signal } : undefined,
+  );
+
+  const codec = await findCodec(editor, initialBundle.typeCid);
+  if (!codec) {
+    const allowed = (await supportedTypes(editor))
+      .map((entry) => entry.typeCid)
+      .join(", ");
     throw new Error(
-      "Open session identity must be a non-empty host session ID",
+      `Unsupported Bundle Type CID "${initialBundle.typeCid}"; expected one of: ${allowed}`,
     );
   }
+
+  const rawModel = await codec.load(initialBundle, {
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+  });
+  let currentModel: Model = structuredClone(editor.model.parse(rawModel));
+
   const sessionId = options.sessionId ?? null;
-  const { editor } = options;
-  const types = await supportedTypes(editor);
-  const source = await options.storage.open(options.bundleCid, {
-    ...(options.signal ? { signal: options.signal } : {}),
-  });
-  if (source.cid !== options.bundleCid) {
-    throw new Error("Storage returned a different input Bundle CID");
-  }
-  const actualType = (await encodeSchema(source.type)).cid.toString();
-  if (actualType !== source.typeCid) {
-    throw new Error("Bundle exact type CID does not match its full definition");
-  }
-  const selected = types.findIndex((type) => type.typeCid === actualType);
-  if (selected < 0) {
-    throw new Error(`Unsupported exact type: ${actualType}`);
-  }
-  const codec = editor.codecs[selected]!;
-  const bundle: OpenBundleReader = Object.freeze({
-    cid: source.cid,
-    typeCid: source.typeCid,
-    get type() {
-      return structuredClone(source.type);
-    },
-    manifest: Object.freeze({ ...source.manifest }),
-    files: Object.freeze([...source.files]),
-    readFile: (path: string, readOptions?: OpenOperationOptions) =>
-      source.readFile(path, readOptions),
-  });
+  const readOnly = options.readOnly === true;
+  const canDerive =
+    !readOnly &&
+    typeof codec.save === "function" &&
+    options.derive !== undefined;
+  const canSubmit = !readOnly && canDerive && options.submit !== undefined;
 
-  let model: Model = structuredClone(
-    editor.model.parse(
-      await codec.load(bundle, {
-        ...(options.signal ? { signal: options.signal } : {}),
-      }),
-    ),
-  );
-  options.signal?.throwIfAborted();
-
-  const initialTarget = options.storage.getOpenTarget
-    ? await options.storage.getOpenTarget(
-        options.signal ? { signal: options.signal } : {},
-      )
-    : null;
-  options.signal?.throwIfAborted();
-
-  const initialDraft = options.storage.getOpenDraft
-    ? await options.storage.getOpenDraft(
-        options.signal ? { signal: options.signal } : {},
-      )
-    : null;
-  options.signal?.throwIfAborted();
-
-  const targetUri = initialTarget?.uri ?? null;
-  const targetWritable = initialTarget?.writable ?? false;
-  let currentTargetBaseCid: string | null = initialTarget?.baseCid ?? null;
-  let currentPendingDraft: OpenPendingDraft | null = initialDraft
-    ? Object.freeze({ ...initialDraft })
-    : null;
-
-  const originalModel = structuredClone(model);
-  let confirmedModel = structuredClone(model);
-  let confirmedCid = bundle.cid;
+  let currentBundle: OpenBundleReader = initialBundle;
+  let derivedBundle: OpenBundleReader | null = null;
+  let baseCid = initialBundle.cid;
   let revision = 0;
-  let reportSequence = 0;
-  let reportQueue: Promise<void> = Promise.resolve();
-  let pendingReports = 0;
-  const maxQueuedReports = 32;
+  let dirty = false;
+  let derivedCid: string | null = null;
   let status: OpenSessionStatus = "open";
-  let queue: Promise<void> = Promise.resolve();
-  let closing: Promise<OpenSessionOutcome> | undefined;
-  let aborting: Promise<OpenSessionOutcome> | undefined;
-  let outcome: OpenSessionOutcome | undefined;
-  let lastDraftSuspended = false;
-  let stagedDraft:
-    { readonly revision: number; readonly confirmedCid: string } | undefined;
-  const lifetime = new AbortController();
-  let queryEpoch = new AbortController();
-  const listeners = new Set<(value: OpenSessionState<Model>) => void>();
-  let resolveClosed!: (value: OpenSessionOutcome) => void;
-  const closed = new Promise<OpenSessionOutcome>((resolve) => {
+
+  const sessionAbort = new AbortController();
+  const listeners = new Set<(state: OpenSessionState<Model>) => void>();
+
+  let resolveClosed!: (outcome: OpenSessionOutcome) => void;
+  let closedSettled = false;
+  const closedPromise = new Promise<OpenSessionOutcome>((resolve) => {
     resolveClosed = resolve;
   });
 
-  const readOnly = Boolean(options.readOnly || !codec.save);
-
-  function isDirty(): boolean {
-    return !isDeepStrictEqual(model, confirmedModel);
+  function settleClosed(outcome: OpenSessionOutcome): void {
+    if (closedSettled) return;
+    closedSettled = true;
+    resolveClosed(outcome);
   }
 
-  function currentTarget(): OpenTargetInfo | null {
-    if (targetUri === null || currentTargetBaseCid === null) return null;
+  function snapshotMeta(): OpenSessionMeta {
     return Object.freeze({
-      uri: targetUri,
-      writable: targetWritable,
-      baseCid: currentTargetBaseCid,
-    });
-  }
-
-  function currentMeta(): OpenSessionMeta {
-    return Object.freeze({
+      baseCid,
       revision,
-      confirmedCid,
-      dirty: isDirty(),
+      dirty,
+      derivedCid,
       readOnly,
+      canDerive,
+      canSubmit,
       status,
-      target: currentTarget(),
-      pendingDraft: currentPendingDraft,
     });
   }
 
-  function state(): OpenSessionState<Model> {
-    return {
-      model: structuredClone(model),
-      meta: currentMeta(),
-    };
+  function snapshotState(): OpenSessionState<Model> {
+    return Object.freeze({
+      model: structuredClone(currentModel),
+      meta: snapshotMeta(),
+    });
   }
 
-  function scheduleReport(extra?: {
-    readonly outcome?: OpenSessionOutcome;
-  }): Promise<void> {
-    if (!options.storage.reportOpenSession) return Promise.resolve();
-    if (pendingReports >= maxQueuedReports && !extra?.outcome) {
-      options.onDiagnostic?.(
-        "Open session metadata report queue is full; dropping intermediate report.",
-      );
-      return reportQueue;
-    }
-    const payload: OpenSessionReport = {
-      sequence: ++reportSequence,
-      revision,
-      status,
-      inputCid: bundle.cid,
-      confirmedCid,
-      dirty: isDirty(),
-      changedFromInput: !isDeepStrictEqual(model, originalModel),
-      targetBaseCid: currentTargetBaseCid,
-      ...(extra?.outcome ? { outcome: extra.outcome } : {}),
-    };
-    pendingReports++;
-    reportQueue = reportQueue.then(async () => {
+  function notify(): void {
+    const state = snapshotState();
+    for (const listener of [...listeners]) {
       try {
-        await options.storage.reportOpenSession!(payload, {
-          signal: AbortSignal.timeout(2_000),
-        });
-      } catch (error) {
-        options.onDiagnostic?.(
-          `Open session metadata report failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      } finally {
-        pendingReports = Math.max(0, pendingReports - 1);
+        listener(state);
+      } catch {
+        // Isolate subscriber failures from session state transitions.
       }
-    });
-    return reportQueue;
+    }
   }
 
-  function drainReports(): Promise<void> {
-    if (!options.storage.reportOpenSession) return Promise.resolve();
-    return Promise.race([
-      reportQueue,
-      new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 1_000);
-        timer.unref();
-      }),
-    ]);
-  }
-
-  function enqueue<T>(operation: () => T | Promise<T>): Promise<T> {
-    const task = queue.then(operation);
-    queue = task.then(
+  let writeTail: Promise<void> = Promise.resolve();
+  function enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
+    const run = writeTail.then(task, task);
+    writeTail = run.then(
       () => {},
       () => {},
     );
-    return task;
+    return run;
   }
 
-  function operationSignal(signal?: AbortSignal): AbortSignal {
-    return signal
-      ? AbortSignal.any([lifetime.signal, signal])
-      : lifetime.signal;
-  }
-
-  function assertOpen(): void {
+  function assertOpen(action: string): void {
     if (status !== "open") {
-      throw new Error(`Open session is ${status}`);
-    }
-  }
-
-  function assertNotTerminated(): void {
-    if (outcome) {
-      throw new Error(`Open session is ${outcome.status}`);
-    }
-  }
-
-  function publish(): void {
-    for (const listener of listeners) {
-      try {
-        listener(state());
-      } catch {
-        /* Observer errors do not affect session operations. */
-      }
-    }
-  }
-
-  function complete(value: OpenSessionOutcome): OpenSessionOutcome {
-    outcome = Object.freeze(value);
-    status = value.status;
-    stagedDraft = undefined;
-    options.signal?.removeEventListener("abort", onExternalAbort);
-    listeners.clear();
-    void scheduleReport({ outcome });
-    resolveClosed(outcome);
-    return outcome;
-  }
-
-  async function deriveCurrentBundle(
-    value: Model,
-    signal: AbortSignal,
-  ): Promise<string> {
-    signal.throwIfAborted();
-    if (isDeepStrictEqual(value, originalModel)) {
-      return bundle.cid;
-    }
-    if (isDeepStrictEqual(value, confirmedModel)) {
-      return confirmedCid;
-    }
-    if (!codec.save) {
-      throw new Error("Read-only codec has no save serializer");
-    }
-    const rawPatch: unknown = await codec.save(structuredClone(value), {
-      bundle,
-      signal,
-    });
-    signal.throwIfAborted();
-    if (
-      rawPatch === null ||
-      typeof rawPatch !== "object" ||
-      Array.isArray(rawPatch)
-    ) {
-      throw new Error("Codec save must return byte file patches");
-    }
-    let patchFiles: OpenFilePatch;
-    let previewPath: string | undefined;
-    if (isOpenSavePatch(rawPatch)) {
-      patchFiles = rawPatch.files;
-      if (rawPatch.previewPath !== undefined) {
-        previewPath = validateCardPreviewPath(rawPatch.previewPath, [
-          bundle.manifest.entry,
-          bundle.manifest.type,
-        ]);
-      }
-    } else {
-      patchFiles = rawPatch as OpenFilePatch;
-    }
-    const files: Record<string, Uint8Array> = {};
-    for (const [path, bytes] of Object.entries(patchFiles)) {
-      safePath(path);
-      if (
-        pathsConflict(path, ".bundle.yaml") ||
-        pathsConflict(path, bundle.manifest.type)
-      ) {
-        throw new Error(
-          "Codec save must not replace Bundle metadata or type definition",
-        );
-      }
-      if (!(bytes instanceof Uint8Array)) {
-        throw new Error("Codec save must return byte file patches");
-      }
-      Object.defineProperty(files, path, {
-        value: new Uint8Array(bytes),
-        enumerable: true,
-      });
-    }
-    if (previewPath !== undefined && !Object.hasOwn(files, previewPath)) {
       throw new Error(
-        `Codec save with previewPath "${previewPath}" must include "${previewPath}" in files`,
+        `Cannot ${action}: session is "${status}" (must be "open")`,
       );
     }
-    const derivedCid = await options.storage.save({
-      baseCid: bundle.cid,
-      files,
-      signal,
-      ...(previewPath !== undefined ? { previewPath } : {}),
-    });
-    signal.throwIfAborted();
-    const derived = await options.storage.open(derivedCid, { signal });
-    if (
-      derived.cid !== derivedCid ||
-      derived.typeCid !== actualType ||
-      (await encodeSchema(derived.type)).cid.toString() !== actualType
-    ) {
-      throw new Error("Saved Bundle must retain the original exact type");
-    }
-    const roundtrip = editor.model.parse(await codec.load(derived, { signal }));
-    signal.throwIfAborted();
-    if (!isDeepStrictEqual(roundtrip, value)) {
-      throw new Error(
-        "Original codec cannot preserve the complete model; explicit migration is required",
-      );
-    }
-    return derivedCid;
-  }
-
-  function abortSession(
-    reason: unknown = new Error("Open session aborted"),
-  ): Promise<OpenSessionOutcome> {
-    if (outcome) return Promise.resolve(outcome);
-    if (aborting) return aborting;
-    status = "aborted";
-    aborting = enqueue(async () => {
-      const done = complete({ status: "aborted" });
-      await drainReports();
-      return done;
-    });
-    lifetime.abort(reason);
-    return aborting;
-  }
-
-  function onExternalAbort(): void {
-    void abortSession(options.signal?.reason);
-  }
-
-  function beginClosing(): void {
-    if (status === "closing") return;
-    status = "closing";
-    void scheduleReport();
-    queryEpoch.abort(new Error("Open session is closing"));
-  }
-
-  function reopen(): void {
-    if (outcome || closing || lifetime.signal.aborted) return;
-    queryEpoch = new AbortController();
-    status = "open";
-    void scheduleReport();
-  }
-
-  function runClose(
-    request: OpenOperationOptions,
-    optionsClose: { readonly suspendDraft: boolean },
-  ): Promise<OpenSessionOutcome> {
-    if (outcome) {
-      return outcome.status === "closed"
-        ? Promise.resolve(outcome)
-        : Promise.reject(new Error(`Open session is ${outcome.status}`));
-    }
-    if (closing) return closing;
-    if (status !== "open" && status !== "closing") {
-      return Promise.reject(new Error(`Open session is ${status}`));
-    }
-    closing = enqueue(async () => {
-      if (outcome?.status === "closed") return outcome;
-      const sig = operationSignal(request.signal);
-      sig.throwIfAborted();
-      let suspendedDraft = false;
-      if (
-        optionsClose.suspendDraft &&
-        !readOnly &&
-        isDirty() &&
-        codec.save &&
-        options.storage.saveOpenDraft
-      ) {
-        const value = structuredClone(
-          editor.model.parse(structuredClone(model)),
-        );
-        const draftCid = await deriveCurrentBundle(value, sig);
-        sig.throwIfAborted();
-        await options.storage.saveOpenDraft({
-          baseCid: confirmedCid,
-          draftCid,
-          revision,
-          signal: sig,
-        });
-        sig.throwIfAborted();
-        suspendedDraft = true;
-      } else if (!optionsClose.suspendDraft && options.storage.clearOpenDraft) {
-        try {
-          await options.storage.clearOpenDraft({ signal: sig });
-          currentPendingDraft = null;
-        } catch {
-          // Best-effort draft cleanup must not block normal session close.
-        }
-        sig.throwIfAborted();
-      }
-      const finalCid = confirmedCid;
-      const finalRevision = revision;
-      await options.storage.submit(finalCid, { signal: sig });
-      sig.throwIfAborted();
-      lastDraftSuspended = suspendedDraft;
-      const done = complete({
-        status: "closed",
-        bundleCid: finalCid,
-        revision: finalRevision,
-      });
-      await drainReports();
-      return done;
-    }).catch((error: unknown) => {
-      closing = undefined;
-      reopen();
-      throw error;
-    });
-    // Publish the shared promise before query abort listeners can re-enter close().
-    beginClosing();
-    return closing;
-  }
-
-  function prepareShutdown(
-    request: OpenOperationOptions = {},
-  ): Promise<OpenSessionShutdownPrepareResult> {
-    if (outcome) {
-      return Promise.resolve(
-        outcome.status === "closed"
-          ? { status: "ready", draftSuspended: lastDraftSuspended }
-          : {
-              status: "rejected",
-              code: "ABORTED",
-              reason: SHUTDOWN_ABORTED_REASON,
-            },
-      );
-    }
-    if (request.signal?.aborted || lifetime.signal.aborted) {
-      return Promise.resolve({
-        status: "rejected",
-        code: "ABORTED",
-        reason: SHUTDOWN_ABORTED_REASON,
-      });
-    }
-    return enqueue(async (): Promise<OpenSessionShutdownPrepareResult> => {
-      if (outcome) {
-        return outcome.status === "closed"
-          ? { status: "ready", draftSuspended: lastDraftSuspended }
-          : {
-              status: "rejected",
-              code: "ABORTED",
-              reason: SHUTDOWN_ABORTED_REASON,
-            };
-      }
-      const sig = operationSignal(request.signal);
-      if (isAborted(sig)) {
-        return {
-          status: "rejected",
-          code: "ABORTED",
-          reason: SHUTDOWN_ABORTED_REASON,
-        };
-      }
-      const dirtyNow = !readOnly && isDirty();
-      if (!dirtyNow) {
-        return { status: "ready", draftSuspended: false };
-      }
-      if (
-        typeof codec.save !== "function" ||
-        typeof options.storage.saveOpenDraft !== "function"
-      ) {
-        return {
-          status: "rejected",
-          code: "UNSAVED_CHANGES",
-          reason: SHUTDOWN_UNSAVED_CHANGES_REASON,
-        };
-      }
-      if (
-        stagedDraft !== undefined &&
-        stagedDraft.revision === revision &&
-        stagedDraft.confirmedCid === confirmedCid
-      ) {
-        return { status: "ready", draftSuspended: true };
-      }
-      try {
-        const value = structuredClone(
-          editor.model.parse(structuredClone(model)),
-        );
-        const draftCid = await deriveCurrentBundle(value, sig);
-        if (isAborted(sig)) {
-          return {
-            status: "rejected",
-            code: "ABORTED",
-            reason: SHUTDOWN_ABORTED_REASON,
-          };
-        }
-        await options.storage.saveOpenDraft({
-          baseCid: confirmedCid,
-          draftCid,
-          revision,
-          signal: sig,
-        });
-        if (isAborted(sig)) {
-          return {
-            status: "rejected",
-            code: "ABORTED",
-            reason: SHUTDOWN_ABORTED_REASON,
-          };
-        }
-        stagedDraft = { revision, confirmedCid };
-        return { status: "ready", draftSuspended: true };
-      } catch (error) {
-        if (lifetime.signal.aborted) {
-          void abortSession();
-          return {
-            status: "rejected",
-            code: "ABORTED",
-            reason: SHUTDOWN_ABORTED_REASON,
-          };
-        }
-        if (isAborted(sig) || isAbortError(error)) {
-          return {
-            status: "rejected",
-            code: "ABORTED",
-            reason: SHUTDOWN_ABORTED_REASON,
-          };
-        }
-        return {
-          status: "rejected",
-          code: "DRAFT_SAVE_FAILED",
-          reason: formatDraftSaveFailedReason(error),
-        };
-      }
-    });
-  }
-
-  function negotiateShutdown(
-    request: OpenOperationOptions = {},
-  ): Promise<OpenSessionShutdownResult> {
-    if (outcome) {
-      return Promise.resolve(
-        outcome.status === "closed"
-          ? {
-              status: "closed",
-              bundleCid: outcome.bundleCid,
-              revision: outcome.revision,
-              draftSuspended: lastDraftSuspended,
-            }
-          : {
-              status: "rejected",
-              code: "ABORTED",
-              reason: SHUTDOWN_ABORTED_REASON,
-            },
-      );
-    }
-    if (request.signal?.aborted || lifetime.signal.aborted) {
-      return Promise.resolve({
-        status: "rejected",
-        code: "ABORTED",
-        reason: SHUTDOWN_ABORTED_REASON,
-      });
-    }
-    return enqueue(async (): Promise<OpenSessionShutdownResult> => {
-      if (outcome) {
-        return outcome.status === "closed"
-          ? {
-              status: "closed",
-              bundleCid: outcome.bundleCid,
-              revision: outcome.revision,
-              draftSuspended: lastDraftSuspended,
-            }
-          : {
-              status: "rejected",
-              code: "ABORTED",
-              reason: SHUTDOWN_ABORTED_REASON,
-            };
-      }
-      const sig = operationSignal(request.signal);
-      if (isAborted(sig)) {
-        return {
-          status: "rejected",
-          code: "ABORTED",
-          reason: SHUTDOWN_ABORTED_REASON,
-        };
-      }
-      const dirtyNow = !readOnly && isDirty();
-      if (
-        dirtyNow &&
-        (typeof codec.save !== "function" ||
-          typeof options.storage.saveOpenDraft !== "function")
-      ) {
-        return {
-          status: "rejected",
-          code: "UNSAVED_CHANGES",
-          reason: SHUTDOWN_UNSAVED_CHANGES_REASON,
-        };
-      }
-      beginClosing();
-      try {
-        if (dirtyNow) {
-          const alreadyStaged =
-            stagedDraft !== undefined &&
-            stagedDraft.revision === revision &&
-            stagedDraft.confirmedCid === confirmedCid;
-          if (!alreadyStaged) {
-            const value = structuredClone(
-              editor.model.parse(structuredClone(model)),
-            );
-            const draftCid = await deriveCurrentBundle(value, sig);
-            if (isAborted(sig)) {
-              reopen();
-              return {
-                status: "rejected",
-                code: "ABORTED",
-                reason: SHUTDOWN_ABORTED_REASON,
-              };
-            }
-            await options.storage.saveOpenDraft!({
-              baseCid: confirmedCid,
-              draftCid,
-              revision,
-              signal: sig,
-            });
-            if (!isAborted(sig)) {
-              stagedDraft = { revision, confirmedCid };
-            }
-          }
-        }
-        if (isAborted(sig)) {
-          reopen();
-          return {
-            status: "rejected",
-            code: "ABORTED",
-            reason: SHUTDOWN_ABORTED_REASON,
-          };
-        }
-        const finalCid = confirmedCid;
-        const finalRevision = revision;
-        await options.storage.submit(finalCid, { signal: sig });
-        lifetime.signal.throwIfAborted();
-        lastDraftSuspended = dirtyNow;
-        complete({
-          status: "closed",
-          bundleCid: finalCid,
-          revision: finalRevision,
-        });
-        await drainReports();
-        return {
-          status: "closed",
-          bundleCid: finalCid,
-          revision: finalRevision,
-          draftSuspended: dirtyNow,
-        };
-      } catch (error) {
-        if (lifetime.signal.aborted) {
-          void abortSession();
-          return {
-            status: "rejected",
-            code: "ABORTED",
-            reason: SHUTDOWN_ABORTED_REASON,
-          };
-        }
-        reopen();
-        if (isAborted(sig) || isAbortError(error)) {
-          return {
-            status: "rejected",
-            code: "ABORTED",
-            reason: SHUTDOWN_ABORTED_REASON,
-          };
-        }
-        if (dirtyNow) {
-          return {
-            status: "rejected",
-            code: "DRAFT_SAVE_FAILED",
-            reason: formatDraftSaveFailedReason(error),
-          };
-        }
-        throw error;
-      }
-    });
-  }
-
-  options.signal?.addEventListener("abort", onExternalAbort, { once: true });
-  if (options.signal?.aborted) {
-    onExternalAbort();
-  } else {
-    void scheduleReport();
   }
 
   const session: OpenSession<Model> = {
-    editor,
-    codec,
-    bundle,
-    get target() {
-      return currentTarget();
+    get model(): Readonly<Model> {
+      return structuredClone(currentModel);
     },
-    get pendingDraft() {
-      return currentPendingDraft;
+    get meta(): OpenSessionMeta {
+      return snapshotMeta();
     },
-    get model() {
-      return structuredClone(model);
+    get state(): OpenSessionState<Model> {
+      return snapshotState();
     },
-    get revision() {
-      return revision;
+    get closed(): Promise<OpenSessionOutcome> {
+      return closedPromise;
     },
-    get confirmedCid() {
-      return confirmedCid;
-    },
-    get dirty() {
-      return isDirty();
-    },
-    readOnly,
-    get status() {
-      return status;
-    },
-    closed,
-    state,
-    async query(name, input, signal) {
-      assertOpen();
-      const queries = editor.queries;
-      if (!queries || !Object.hasOwn(queries, name)) {
-        throw new Error(`Unknown query: ${name}`);
-      }
-      const queryDef = queries[name]!;
-      const parsedInput: unknown = structuredClone(
-        queryDef.input.parse(cloneToolArguments(input)),
-      );
-      const activeSignal = AbortSignal.any([
-        lifetime.signal,
-        queryEpoch.signal,
-        ...(signal ? [signal] : []),
-      ]);
-      activeSignal.throwIfAborted();
-      const snapshot = enqueue(() => {
-        activeSignal.throwIfAborted();
-        assertOpen();
-        const copy = structuredClone(
-          editor.model.parse(structuredClone(model)),
-        );
-        const context = Object.freeze({
-          signal: activeSignal,
-          sessionId,
-          revision,
-        });
-        return { copy, context };
-      });
-      const task = snapshot.then(async ({ copy, context }) => {
-        activeSignal.throwIfAborted();
-        const result: unknown = await queryDef.execute(
-          copy,
-          parsedInput,
-          context,
-        );
-        activeSignal.throwIfAborted();
-        return cloneToolResult(result);
-      });
-      return waitForQuery(task, activeSignal);
-    },
-    async apply(name, input, signal) {
-      assertOpen();
-      if (readOnly) {
-        throw new Error("Read-only session prohibits write operators");
-      }
-      const operators = editor.operators;
-      if (!operators || !Object.hasOwn(operators, name)) {
-        throw new Error(`Unknown operator: ${name}`);
-      }
-      const operatorDef = operators[name]!;
-      const parsedInput: unknown = structuredClone(
-        operatorDef.input.parse(cloneToolArguments(input)),
-      );
-      const activeSignal = operationSignal(signal);
-      activeSignal.throwIfAborted();
-      return enqueue(async () => {
-        assertNotTerminated();
-        activeSignal.throwIfAborted();
-        const prev = structuredClone(
-          editor.model.parse(structuredClone(model)),
-        );
-        const rawNext = operatorEnvelope(
-          await operatorDef.apply(prev, parsedInput, {
-            signal: activeSignal,
-          }),
-        );
-        const next = structuredClone(
-          editor.model.parse(structuredClone(rawNext.model)),
-        );
-        const result = cloneToolResult(
-          Object.hasOwn(rawNext, "result") ? rawNext.result : { content: [] },
-        );
-        activeSignal.throwIfAborted();
-        if (result.isError) return { state: state(), result };
-        if (!isDeepStrictEqual(model, next)) {
-          model = next;
-          revision++;
-          stagedDraft = undefined;
-          publish();
-          void scheduleReport();
-        }
-        return { state: state(), result };
-      });
-    },
-    subscribe(listener) {
-      assertOpen();
+
+    subscribe(listener: (state: OpenSessionState<Model>) => void): () => void {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
       };
     },
-    async save(request = {}) {
-      assertOpen();
-      if (readOnly) {
-        throw new Error("Read-only session prohibits saving");
-      }
-      return enqueue(async () => {
-        assertNotTerminated();
-        const signal = operationSignal(request.signal);
-        signal.throwIfAborted();
-        const value = structuredClone(
-          editor.model.parse(structuredClone(model)),
-        );
-        const savedRevision = revision;
 
+    async query(
+      name: string,
+      input: unknown,
+      opOptions?: OpenOperationOptions,
+    ): Promise<CallToolResult> {
+      assertOpen(`execute query "${name}"`);
+      const queryDef = editor.queries?.[name];
+      if (!queryDef) {
+        throw new Error(`Unknown query "${name}"`);
+      }
+      const clonedInput = cloneToolArguments(input ?? {});
+      const parsedInput: unknown = queryDef.input.parse(clonedInput);
+      const modelSnapshot = structuredClone(currentModel);
+      const revSnapshot = revision;
+      const linked = linkAbortSignals(
+        options.signal,
+        sessionAbort.signal,
+        opOptions?.signal,
+      );
+      try {
+        const result = await queryDef.execute(modelSnapshot, parsedInput, {
+          signal: linked.signal,
+          sessionId,
+          revision: revSnapshot,
+        });
+        return cloneToolResult(result);
+      } finally {
+        linked.dispose();
+      }
+    },
+
+    apply(
+      name: string,
+      input: unknown,
+      opOptions?: OpenApplyOptions,
+    ): Promise<CallToolResult> {
+      return enqueueWrite(async () => {
+        assertOpen(`apply operator "${name}"`);
+        if (readOnly) {
+          throw new Error(
+            `Cannot apply operator "${name}": session is read-only`,
+          );
+        }
+        const operatorDef = editor.operators?.[name];
+        if (!operatorDef) {
+          throw new Error(`Unknown operator "${name}"`);
+        }
         if (
-          targetUri !== null &&
-          targetWritable &&
-          currentTargetBaseCid !== null
+          opOptions?.expectedRevision !== undefined &&
+          opOptions.expectedRevision !== revision
         ) {
-          if (!options.storage.saveOpenTarget) {
-            throw new Error("Open storage does not support saving to target");
+          throw new Error(
+            `Revision conflict applying "${name}": expected revision ${String(opOptions.expectedRevision)}, actual revision ${String(revision)}`,
+          );
+        }
+        const clonedInput = cloneToolArguments(input ?? {});
+        const parsedInput: unknown = operatorDef.input.parse(clonedInput);
+        const linked = linkAbortSignals(
+          options.signal,
+          sessionAbort.signal,
+          opOptions?.signal,
+        );
+        try {
+          const rawOutcome = await operatorDef.apply(
+            structuredClone(currentModel),
+            parsedInput,
+            { signal: linked.signal },
+          );
+          const envelope = operatorEnvelope(rawOutcome);
+          const nextModel = structuredClone(editor.model.parse(envelope.model));
+          const changed = !isDeepStrictEqual(currentModel, nextModel);
+          const toolResult: CallToolResult =
+            envelope.result !== undefined
+              ? cloneToolResult(envelope.result)
+              : {
+                  content: [
+                    {
+                      type: "text",
+                      text: JSON.stringify({
+                        operator: name,
+                        revision: changed ? revision + 1 : revision,
+                        changed,
+                      }),
+                    },
+                  ],
+                };
+          if (changed) {
+            currentModel = nextModel;
+            revision += 1;
+            dirty = true;
+            derivedCid = null;
+            derivedBundle = null;
+            notify();
           }
-          const effectiveExpectCid = request.expectCid ?? currentTargetBaseCid;
-          if (
-            isDeepStrictEqual(value, confirmedModel) &&
-            confirmedCid === effectiveExpectCid &&
-            request.expectCid === undefined
-          ) {
-            return {
-              status: "unchanged",
-              bundleCid: confirmedCid,
-              revision: savedRevision,
-              uri: targetUri,
-            };
-          }
-          const localCid = await deriveCurrentBundle(value, signal);
-          if (
-            localCid === effectiveExpectCid &&
-            request.expectCid === undefined
-          ) {
-            return {
-              status: "unchanged",
-              bundleCid: localCid,
-              revision: savedRevision,
-              uri: targetUri,
-            };
-          }
-          const result = await options.storage.saveOpenTarget({
-            cid: localCid,
-            expectCid: effectiveExpectCid,
-            signal,
+          return toolResult;
+        } finally {
+          linked.dispose();
+        }
+      });
+    },
+
+    derive(opOptions?: OpenOperationOptions): Promise<OpenDeriveResult> {
+      return enqueueWrite(async () => {
+        assertOpen("derive bundle");
+        if (!canDerive || codec.save === undefined) {
+          throw new Error(
+            "Bundle derivation is unsupported in this session (requires writable mode, codec.save, and derive handler)",
+          );
+        }
+        if (!dirty && derivedCid === null) {
+          return {
+            status: "unchanged",
+            bundleCid: baseCid,
+            baseCid,
+            revision,
+          };
+        }
+        if (derivedCid !== null) {
+          return {
+            status: "unchanged",
+            bundleCid: derivedCid,
+            baseCid,
+            revision,
+          };
+        }
+        const linked = linkAbortSignals(
+          options.signal,
+          sessionAbort.signal,
+          opOptions?.signal,
+        );
+        try {
+          const rawPatch = await codec.save(structuredClone(currentModel), {
+            bundle: currentBundle,
+            signal: linked.signal,
           });
-          if (result.status === "saved") {
-            currentTargetBaseCid = localCid;
-            confirmedCid = localCid;
-            confirmedModel = value;
-            currentPendingDraft = null;
-            stagedDraft = undefined;
-            publish();
-            void scheduleReport();
+          const patch = normalizeSavePatch(
+            rawPatch,
+            currentBundle.manifest.preview,
+          );
+          const deriveRes = await options.derive({
+            baseCid,
+            patch,
+            bundle: currentBundle,
+            signal: linked.signal,
+          });
+          if (
+            typeof deriveRes.bundleCid !== "string" ||
+            deriveRes.bundleCid.trim().length === 0
+          ) {
+            throw new Error("derive() handler must return a valid bundleCid");
+          }
+          CID.parse(deriveRes.bundleCid);
+          const verifiedBundle = await storage.openBundle(deriveRes.bundleCid, {
+            signal: linked.signal,
+          });
+          if (verifiedBundle.typeCid !== currentBundle.typeCid) {
+            throw new Error(
+              `Derived Bundle Type CID "${verifiedBundle.typeCid}" does not match expected "${currentBundle.typeCid}"`,
+            );
+          }
+          derivedCid = verifiedBundle.cid;
+          derivedBundle = verifiedBundle;
+          notify();
+          return {
+            status: "derived",
+            bundleCid: derivedCid,
+            baseCid,
+            revision,
+          };
+        } finally {
+          linked.dispose();
+        }
+      });
+    },
+
+    submit(opOptions?: OpenSubmitOptions): Promise<OpenSubmitOutcome> {
+      return enqueueWrite(async () => {
+        assertOpen("submit bundle");
+        if (!canSubmit) {
+          throw new Error(
+            "Bundle submission is unsupported in this session (requires writable mode, derive capability, and submit handler)",
+          );
+        }
+        if (!dirty && derivedCid === null) {
+          return {
+            status: "unchanged",
+            bundleCid: baseCid,
+            baseCid,
+            revision,
+            headCid: null,
+            path: null,
+          };
+        }
+        if (derivedCid === null) {
+          throw new Error(
+            "No derived Bundle CID for current revision; call derive() before submit()",
+          );
+        }
+        if (
+          opOptions?.expectedBundleCid !== undefined &&
+          opOptions.expectedBundleCid !== derivedCid
+        ) {
+          throw new Error(
+            `Expected derived Bundle CID "${opOptions.expectedBundleCid}" does not match current derivedCid "${derivedCid}"`,
+          );
+        }
+        const linked = linkAbortSignals(
+          options.signal,
+          sessionAbort.signal,
+          opOptions?.signal,
+        );
+        try {
+          const submittedCid = derivedCid;
+          const result = await options.submit({
+            baseCid,
+            bundleCid: submittedCid,
+            signal: linked.signal,
+          });
+          if (result.status === "conflict") {
             return {
-              status: "saved",
-              bundleCid: localCid,
-              revision: savedRevision,
-              uri: targetUri,
+              status: "conflict",
+              baseCid,
+              bundleCid: submittedCid,
+              revision,
+              headCid: result.headCid ?? null,
+              path: result.path ?? null,
+              ...(result.reason !== undefined ? { reason: result.reason } : {}),
             };
           }
+          baseCid = submittedCid;
+          if (derivedBundle !== null) {
+            currentBundle = derivedBundle;
+          }
+          derivedCid = null;
+          derivedBundle = null;
+          dirty = false;
+          notify();
           return {
-            status: "conflict",
-            uri: targetUri,
-            baseCid: result.baseCid,
-            localCid: result.localCid,
-            remoteCid: result.remoteCid,
-            revision: savedRevision,
+            status: "submitted",
+            bundleCid: baseCid,
+            baseCid,
+            revision,
+            headCid: result.headCid ?? null,
+            path: result.path ?? null,
           };
+        } finally {
+          linked.dispose();
         }
+      });
+    },
 
-        if (isDeepStrictEqual(value, confirmedModel)) {
-          return {
-            status: "unchanged",
-            bundleCid: confirmedCid,
-            revision: savedRevision,
-            uri: null,
-          };
+    close(): Promise<OpenSessionOutcome> {
+      return enqueueWrite(async () => {
+        if (status === "closed" || status === "aborted") {
+          return closedPromise;
         }
-        const localCid = await deriveCurrentBundle(value, signal);
-        if (localCid === confirmedCid) {
-          return {
-            status: "unchanged",
-            bundleCid: localCid,
-            revision: savedRevision,
-            uri: null,
-          };
-        }
-        confirmedCid = localCid;
-        confirmedModel = value;
-        currentPendingDraft = null;
-        stagedDraft = undefined;
-        publish();
-        void scheduleReport();
-        return {
-          status: "saved",
-          bundleCid: localCid,
-          revision: savedRevision,
-          uri: null,
+        status = "closing";
+        sessionAbort.abort(new Error("Session closed"));
+        notify();
+        status = "closed";
+        notify();
+        const outcome: OpenSessionOutcome = {
+          status: "closed",
+          baseCid,
+          derivedCid,
+          revision,
+          dirty,
         };
+        settleClosed(outcome);
+        return outcome;
       });
     },
-    close(request = {}) {
-      return runClose(request, { suspendDraft: false });
-    },
-    suspendAndClose(request = {}) {
-      return runClose(request, { suspendDraft: true });
-    },
-    negotiateShutdown,
-    async restoreDraft(request = {}) {
-      assertOpen();
-      if (readOnly) {
-        throw new Error("Read-only session prohibits restoring drafts");
+
+    abort(): Promise<OpenSessionOutcome> {
+      if (status === "closed" || status === "aborted") {
+        return closedPromise;
       }
-      if (!currentPendingDraft) {
-        throw new Error("No pending draft to restore");
-      }
-      return enqueue(async () => {
-        assertNotTerminated();
-        if (!currentPendingDraft) {
-          throw new Error("No pending draft to restore");
-        }
-        const signal = operationSignal(request.signal);
-        signal.throwIfAborted();
-        const draftCid = currentPendingDraft.draftCid;
-        const draftBundle = await options.storage.open(draftCid, { signal });
-        if (
-          draftBundle.cid !== draftCid ||
-          draftBundle.typeCid !== actualType ||
-          (await encodeSchema(draftBundle.type)).cid.toString() !== actualType
-        ) {
-          throw new Error("Draft Bundle must match the original exact type");
-        }
-        const restored = structuredClone(
-          editor.model.parse(await codec.load(draftBundle, { signal })),
-        );
-        signal.throwIfAborted();
-        model = restored;
-        revision++;
-        currentPendingDraft = null;
-        stagedDraft = undefined;
-        publish();
-        void scheduleReport();
-        return state();
-      });
+      status = "aborted";
+      sessionAbort.abort(new Error("Session aborted"));
+      notify();
+      const outcome: OpenSessionOutcome = { status: "aborted" };
+      settleClosed(outcome);
+      return Promise.resolve(outcome);
     },
-    async discardDraft(request = {}) {
-      assertOpen();
-      return enqueue(async () => {
-        assertNotTerminated();
-        const signal = operationSignal(request.signal);
-        signal.throwIfAborted();
-        if (options.storage.clearOpenDraft) {
-          await options.storage.clearOpenDraft({ signal });
-        }
-        currentPendingDraft = null;
-        publish();
-        void scheduleReport();
-        return state();
-      });
-    },
-    abort: () => abortSession(),
   };
 
-  registerPrepareOpenSessionShutdown(session, prepareShutdown);
+  if (options.signal) {
+    if (options.signal.aborted) {
+      void session.abort();
+    } else {
+      options.signal.addEventListener(
+        "abort",
+        () => {
+          void session.abort();
+        },
+        { once: true },
+      );
+    }
+  }
+
   return session;
 }

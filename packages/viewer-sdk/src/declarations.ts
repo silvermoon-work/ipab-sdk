@@ -31,49 +31,6 @@ export interface ViewerBundleReader {
   ): Promise<ReadableStream<Uint8Array>>;
 }
 
-export type ViewerFilePatch = Readonly<Record<string, Uint8Array>>;
-
-export interface ViewerSavePatch {
-  readonly files: ViewerFilePatch;
-  /** Explicit Bundle-relative path to set as manifest.preview on first-time attachment. */
-  readonly previewPath?: string;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-export function isViewerSavePatch(value: unknown): value is ViewerSavePatch {
-  if (!isPlainRecord(value) || !Object.hasOwn(value, "files")) {
-    return false;
-  }
-  if (!isPlainRecord(value.files)) {
-    return false;
-  }
-  for (const key of Object.keys(value)) {
-    if (key !== "files" && key !== "previewPath") {
-      return false;
-    }
-  }
-  if (
-    Object.hasOwn(value, "previewPath") &&
-    value.previewPath !== undefined &&
-    typeof value.previewPath !== "string"
-  ) {
-    return false;
-  }
-  for (const entry of Object.values(value.files)) {
-    if (!(entry instanceof Uint8Array)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 export interface ViewerOperationOptions {
   readonly signal?: AbortSignal;
 }
@@ -82,37 +39,23 @@ export interface ViewerCodecContext {
   readonly signal?: AbortSignal;
 }
 
-export interface ViewerSaveContext {
-  readonly bundle: ViewerBundleReader;
-  readonly signal?: AbortSignal;
-}
-
-/** Unified Codec: decodes a DAG Bundle to an in-memory Model, with optional save serialization for Agent-driven editing. */
-export interface ViewerCodec<
-  Model,
-  SaveResult extends ViewerFilePatch | ViewerSavePatch =
-    ViewerFilePatch | ViewerSavePatch,
-> {
+/** Read-only Codec: decodes an exact DAG Bundle to an in-memory Model. */
+export interface ViewerCodec<Model> {
   /** Exact Bundle Type Schema definition (used for exact matching and supportedTypes). */
   readonly type: BundleTypeDefinition;
   load(
     bundle: ViewerBundleReader,
     ctx: ViewerCodecContext,
   ): Promise<Model> | Model;
-  /** Omit for read-only formats. */
-  save?(
-    model: Readonly<Model>,
-    ctx: ViewerSaveContext,
-  ): Promise<SaveResult> | SaveResult;
 }
 
-/** Captured with the isolated model before the query executes outside the write queue. */
+/** Captured with the isolated model before the query executes. */
 export interface ViewerQueryContext {
-  /** Aborted by caller cancellation, session abort or entry into closing. */
+  /** Aborted by caller cancellation or session shutdown. */
   readonly signal: AbortSignal;
   /** Host-managed session identity; null for hosts that do not supply it. */
   readonly sessionId: string | null;
-  /** Authoritative model revision, not a save counter or confirmed Bundle identity. */
+  /** Authoritative model revision. */
   readonly revision: number;
 }
 
@@ -129,24 +72,6 @@ export interface ViewerQuery<Model, Input = unknown> {
   ): Promise<CallToolResult> | CallToolResult;
 }
 
-export interface ViewerOperatorApplyResult<Model> {
-  readonly model: Model;
-  readonly result?: CallToolResult;
-}
-
-/** Write state transition Prev -> Next (serialized through the session queue; exposed to model only). */
-export interface ViewerOperator<Model, Input = unknown> {
-  readonly description: string;
-  readonly input: SchemaParser<Input>;
-  apply(
-    prev: Readonly<Model>,
-    input: Input,
-    ctx: ViewerCodecContext,
-  ):
-    | Promise<ViewerOperatorApplyResult<Model>>
-    | ViewerOperatorApplyResult<Model>;
-}
-
 /** View declaration (Node side): declares an offline self-contained frontend entry asset. */
 export interface ViewerViewDeclaration {
   readonly resourceUri: `ui://${string}`;
@@ -158,11 +83,11 @@ export interface ViewerViewDeclaration {
   readonly entry: string;
 }
 
-/** Optional bidirectional, non-persistent view-level state declaration (does not affect document revision or dirty state). */
+/** Optional bidirectional, non-persistent view-level state declaration (does not affect document revision). */
 export interface ViewerViewStateDeclaration<Model, ViewState = unknown> {
   /** Runtime validator (and JSON Schema source when using Zod) for the view-level state. */
   readonly schema: SchemaParser<ViewState>;
-  /** Initial view state value or factory derived from the loaded model/bundle (also re-evaluated on load_bundle). */
+  /** Initial view state value or factory derived from the loaded model/bundle. */
   readonly initial:
     | ViewState
     | ((model: Readonly<Model>, bundle: ViewerBundleReader) => ViewState);
@@ -170,7 +95,7 @@ export interface ViewerViewStateDeclaration<Model, ViewState = unknown> {
   readonly description?: string;
 }
 
-/** Unified Viewer definition supporting read-only viewing and optional Agent-only editing. */
+/** Strictly read-only Viewer definition for viewing, pointing/selection feedback, and read-only queries. */
 export interface ViewerDefinition<Model> {
   readonly name: string;
   readonly version: string;
@@ -178,17 +103,11 @@ export interface ViewerDefinition<Model> {
   readonly assetRoot?: string;
   /** In-memory model runtime validator. */
   readonly model: SchemaParser<Model>;
-  /** One or more exact Bundle codecs sharing the same in-memory Model. */
-  readonly codecs: readonly [
-    ViewerCodec<Model, ViewerFilePatch | ViewerSavePatch>,
-    ...ViewerCodec<Model, ViewerFilePatch | ViewerSavePatch>[],
-  ];
-  /** Read-only queries / projections (registered with readOnlyHint: true, visibility: ["model", "app"]). Reserved tool names (`session_state`, `save`, `load_bundle`, `set_citations`, `get_view_state`, `set_view_state`, `close`, `session_suspend`, `restore_draft`, `discard_draft`) throw at `defineViewer()` time. */
+  /** One or more exact read-only Bundle codecs sharing the same in-memory Model. */
+  readonly codecs: readonly [ViewerCodec<Model>, ...ViewerCodec<Model>[]];
+  /** Read-only queries / projections (registered with readOnlyHint: true, visibility: ["model", "app"]). */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   readonly queries?: Readonly<Record<string, ViewerQuery<Model, any>>>;
-  /** Write operators (serialized through the session queue; registered with visibility: ["model"] only when writable). Reserved tool names (`session_state`, `save`, `load_bundle`, `set_citations`, `get_view_state`, `set_view_state`, `close`, `session_suspend`, `restore_draft`, `discard_draft`) throw at `defineViewer()` time. */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  readonly operators?: Readonly<Record<string, ViewerOperator<Model, any>>>;
   /** Optional interactive views (omit for headless / agent-only viewers). */
   readonly views?: readonly ViewerViewDeclaration[];
   /** Optional bidirectional, non-persistent view-level state synchronized between Agent and Views. */
@@ -198,15 +117,9 @@ export interface ViewerDefinition<Model> {
 
 const RESERVED_TOOL_NAMES = new Set([
   "session_state",
-  "save",
-  "load_bundle",
   "set_citations",
   "get_view_state",
   "set_view_state",
-  "close",
-  "session_suspend",
-  "restore_draft",
-  "discard_draft",
 ]);
 
 function validateUiResourceUri(uri: string): void {
@@ -296,10 +209,8 @@ function validateQueries<Model>(
   queries: Readonly<Record<string, AnyViewerQuery<Model>>> | undefined,
   viewUris: ReadonlySet<string>,
 ): {
-  readonly usedToolNames: Set<string>;
   readonly frozenQueries: Readonly<Record<string, AnyViewerQuery<Model>>>;
 } {
-  const usedToolNames = new Set<string>();
   const frozenQueries: Record<string, AnyViewerQuery<Model>> = {};
   if (queries) {
     const queryEntries = Object.entries(queries) as [
@@ -323,20 +234,15 @@ function validateQueries<Model>(
           );
         }
       }
-      usedToolNames.add(name);
       frozenQueries[name] = Object.freeze({ ...query });
     }
   }
-  return { usedToolNames, frozenQueries };
+  return { frozenQueries };
 }
 
 export function defineViewer<
   Model,
   QueryInputs extends Readonly<Record<string, unknown>> = Record<never, never>,
-  OperatorInputs extends Readonly<Record<string, unknown>> = Record<
-    never,
-    never
-  >,
   ViewState = unknown,
 >(definition: {
   readonly name: string;
@@ -344,19 +250,13 @@ export function defineViewer<
   readonly assetRoot?: string;
   readonly model: SchemaParser<Model>;
   readonly codecs: readonly [
-    ViewerCodec<NoInfer<Model>, ViewerFilePatch | ViewerSavePatch>,
-    ...ViewerCodec<NoInfer<Model>, ViewerFilePatch | ViewerSavePatch>[],
+    ViewerCodec<NoInfer<Model>>,
+    ...ViewerCodec<NoInfer<Model>>[],
   ];
   readonly queries?: {
     readonly [K in keyof QueryInputs]: ViewerQuery<
       NoInfer<Model>,
       QueryInputs[K]
-    >;
-  };
-  readonly operators?: {
-    readonly [K in keyof OperatorInputs]: ViewerOperator<
-      NoInfer<Model>,
-      OperatorInputs[K]
     >;
   };
   readonly views?: readonly ViewerViewDeclaration[];
@@ -381,47 +281,14 @@ export function defineViewer<
     Object.freeze({
       type: structuredClone(codec.type),
       load: codec.load.bind(codec),
-      ...(codec.save ? { save: codec.save.bind(codec) } : {}),
     }),
-  ) as unknown as readonly [
-    ViewerCodec<Model, ViewerFilePatch | ViewerSavePatch>,
-    ...ViewerCodec<Model, ViewerFilePatch | ViewerSavePatch>[],
-  ];
+  ) as unknown as readonly [ViewerCodec<Model>, ...ViewerCodec<Model>[]];
 
   const { viewUris, frozenViews } = validateViews(
     definition.views,
     normalizedAppAssetRoot,
   );
-  const { usedToolNames, frozenQueries } = validateQueries(
-    definition.queries,
-    viewUris,
-  );
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const frozenOperators: Record<string, ViewerOperator<Model, any>> = {};
-  if (definition.operators) {
-    const operatorEntries = Object.entries(definition.operators) as [
-      string,
-      ViewerOperator<Model>,
-    ][];
-    for (const [name, operator] of operatorEntries) {
-      if (!name.trim()) {
-        throw new Error("Viewer operator name must not be empty");
-      }
-      if (RESERVED_TOOL_NAMES.has(name)) {
-        throw new Error(
-          `Viewer operator name "${name}" is reserved by viewer-sdk`,
-        );
-      }
-      if (usedToolNames.has(name)) {
-        throw new Error(
-          `Viewer operator name "${name}" collides with a query of the same name`,
-        );
-      }
-      usedToolNames.add(name);
-      frozenOperators[name] = Object.freeze({ ...operator });
-    }
-  }
+  const { frozenQueries } = validateQueries(definition.queries, viewUris);
 
   const frozenViewState = definition.viewState
     ? Object.freeze({
@@ -445,9 +312,6 @@ export function defineViewer<
     model: definition.model,
     codecs: Object.freeze(frozenCodecs),
     ...(definition.queries ? { queries: Object.freeze(frozenQueries) } : {}),
-    ...(definition.operators
-      ? { operators: Object.freeze(frozenOperators) }
-      : {}),
     ...(definition.views ? { views: Object.freeze(frozenViews) } : {}),
     ...(frozenViewState ? { viewState: frozenViewState } : {}),
   });

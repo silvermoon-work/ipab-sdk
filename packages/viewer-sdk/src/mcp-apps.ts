@@ -1,10 +1,8 @@
-import type { IpabAppContext } from "@ipab/app-sdk";
 import {
-  createAppAssetReader as createLayer1AppAssetReader,
+  createAppAssetReader,
   createMcpAppServer as createLayer1McpAppServer,
   DEFAULT_MCP_APP_ASSET_ROOT,
   hasMcpAppsUiCapability,
-  IPAB_MCP_CHANNEL_NAME,
   MAX_MCP_APP_ASSET_BYTES,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
@@ -29,9 +27,9 @@ import type { SchemaParser, ViewerDefinition } from "./declarations.js";
 import type { ViewerSession } from "./session.js";
 
 export {
+  createAppAssetReader,
   DEFAULT_MCP_APP_ASSET_ROOT,
   hasMcpAppsUiCapability,
-  IPAB_MCP_CHANNEL_NAME,
   MAX_MCP_APP_ASSET_BYTES,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
@@ -49,17 +47,6 @@ export {
 };
 
 const emptyInputSchema = z.object({}).strict();
-const saveInputSchema = z
-  .object({
-    expectCid: z.string().min(1).optional(),
-  })
-  .strict();
-const loadBundleInputSchema = z
-  .object({
-    bundleCid: z.string().min(1),
-    force: z.boolean().optional(),
-  })
-  .strict();
 const setCitationsInputSchema = z
   .object({
     citations: z
@@ -95,8 +82,6 @@ const setCitationsInputSchema = z
 
 function toToolInputSchema(parser: SchemaParser<unknown>): z.ZodType {
   const schema = parser instanceof z.ZodType ? parser : z.looseObject({});
-  // Advertise the author schema, but preserve raw arguments until the session
-  // checks its budget and parses them. SDK-side parsing could strip fields first.
   return z.looseObject({}).meta(z.toJSONSchema(schema, { io: "input" }));
 }
 
@@ -113,24 +98,13 @@ function formatErrorResult(error: unknown): McpAppToolResult {
 
 export type CreateViewerMcpServerOptions = CreateMcpAppServerOptions;
 
-export function createAppAssetReader(
-  context: Pick<IpabAppContext, "appCid" | "get">,
-  options?: { readonly maxBytes?: number },
-): ReadAppAsset {
-  return createLayer1AppAssetReader(context as IpabAppContext, options);
-}
-
 /**
- * Builds the MCP Server for a ViewerDefinition and ViewerSession:
+ * Builds the read-only MCP Server for a ViewerDefinition and ViewerSession:
  * - Registers declared `views` as `ui://` resources backed by `readAppAsset(view.entry)`
  * - Registers `queries` as read-only tools (`readOnlyHint: true`, `visibility: ["model", "app"]`)
- * - Registers `operators` (`visibility: ["model"]` ONLY) when `!session.readOnly`
- * - Registers `save` (`visibility: ["model"]` ONLY) when `!session.readOnly`
- * - Registers `load_bundle` (`visibility: ["model"]` ONLY) for in-place live sync
  * - Registers `set_citations` (`visibility: ["model"]` ONLY) for Agent-driven citations and panel control
  * - Registers `get_view_state` / `set_view_state` (`visibility: ["model", "app"]`) when `viewer.viewState` is declared
- * - Registers `session_state`, `close`, and `session_suspend` (`visibility: ["app"]`)
- * - Registers `restore_draft` / `discard_draft` (`visibility: ["model"]` ONLY) when `session.pendingDraft !== null`
+ * - Registers `session_state` (`visibility: ["app"]`, `readOnlyHint: true`)
  */
 export function createViewerMcpServer<Model>(
   viewer: ViewerDefinition<Model>,
@@ -170,97 +144,10 @@ export function createViewerMcpServer<Model>(
     });
   }
 
-  if (!session.readOnly) {
-    for (const [name, operatorDef] of Object.entries(viewer.operators ?? {})) {
-      tools.push({
-        name,
-        description: operatorDef.description,
-        inputSchema: toToolInputSchema(operatorDef.input),
-        visibility: ["model"],
-        handler: async (input, context) => {
-          try {
-            const outcome = await session.apply(name, input, context.signal);
-            return outcome.result;
-          } catch (error) {
-            return formatErrorResult(error);
-          }
-        },
-      });
-    }
-
-    tools.push({
-      name: "save",
-      description:
-        "Confirm current edits as an immutable Checkpoint Bundle CID (and atomically CAS-write to the bound Swarm target URI when writable).",
-      inputSchema: saveInputSchema,
-      visibility: ["model"],
-      handler: async (input, context) => {
-        try {
-          const parsed = saveInputSchema.parse(input);
-          const result = await session.save({
-            ...(parsed.expectCid !== undefined
-              ? { expectCid: parsed.expectCid }
-              : {}),
-            ...(context.signal ? { signal: context.signal } : {}),
-          });
-          const payload: Record<string, unknown> = { ...result };
-          const text =
-            result.status === "saved"
-              ? result.uri
-                ? `Saved to ${result.uri} at revision ${String(result.revision)}: ${result.bundleCid}`
-                : `Checkpoint saved at revision ${String(result.revision)}: ${result.bundleCid}`
-              : result.status === "unchanged"
-                ? `No changes to save at revision ${String(result.revision)}: ${result.bundleCid}`
-                : `Conflict saving to ${result.uri} (baseCid=${result.baseCid}, remoteCid=${result.remoteCid ?? "null"}, localCid=${result.localCid})`;
-          return {
-            isError: false,
-            content: [{ type: "text", text }],
-            structuredContent: payload,
-          };
-        } catch (error) {
-          return formatErrorResult(error);
-        }
-      },
-    });
-  }
-
-  tools.push({
-    name: "load_bundle",
-    description:
-      "Load a new Bundle CID into the active viewer session in place, updating the model and refreshing open Views without reopening. Rejects when unsaved edits or a pending draft exist unless force: true.",
-    inputSchema: loadBundleInputSchema,
-    visibility: ["model"],
-    handler: async (input, context) => {
-      try {
-        const parsed = loadBundleInputSchema.parse(input);
-        const next = await session.loadBundle(parsed.bundleCid, {
-          ...(parsed.force !== undefined ? { force: parsed.force } : {}),
-          ...(context.signal ? { signal: context.signal } : {}),
-        });
-        const payload: Record<string, unknown> = {
-          model: next.model,
-          meta: next.meta,
-        };
-        return {
-          isError: false,
-          content: [
-            {
-              type: "text",
-              text: `Loaded bundle ${next.meta.bundle.cid} at revision ${String(next.meta.revision)}`,
-            },
-          ],
-          structuredContent: payload,
-        };
-      } catch (error) {
-        return formatErrorResult(error);
-      }
-    },
-  });
-
   tools.push({
     name: "set_citations",
     description:
-      "Control highlighted citations ([1], [2], ...) and the Citations panel in the open Viewer UI without changing document revision or dirty state. All fields are optional (omitted fields stay unchanged; citations: [] clears all). Shape: { citations?: [{ locator, ref?, label?, kind?, excerpt?, region?: { x, y, width, height, unit?: 'ratio'|'px' } }], panelOpen?: boolean, picking?: boolean, focus?: string | number, scroll?: boolean }.",
+      "Control highlighted citations ([1], [2], ...) and the Citations panel in the open Viewer UI without changing document revision. All fields are optional (omitted fields stay unchanged; citations: [] clears all).",
     inputSchema: setCitationsInputSchema,
     visibility: ["model"],
     handler: (input) => {
@@ -307,7 +194,7 @@ export function createViewerMcpServer<Model>(
           structuredContent: {
             citations: next.meta.citations,
             revision: next.meta.revision,
-            bundleCid: next.meta.bundle.cid,
+            bundleCid: next.meta.bundleCid,
           },
         };
       } catch (error) {
@@ -326,8 +213,8 @@ export function createViewerMcpServer<Model>(
     tools.push({
       name: "get_view_state",
       description: viewStateDecl.description
-        ? `Read the current view-level state (non-persistent; does not affect document revision or dirty state). ${viewStateDecl.description}`
-        : "Read the current view-level state (non-persistent; does not affect document revision or dirty state).",
+        ? `Read the current view-level state (non-persistent; does not affect document revision). ${viewStateDecl.description}`
+        : "Read the current view-level state (non-persistent; does not affect document revision).",
       inputSchema: emptyInputSchema,
       visibility: ["model", "app"],
       annotations: { readOnlyHint: true },
@@ -337,7 +224,7 @@ export function createViewerMcpServer<Model>(
           viewState: current.meta.viewState,
           viewStateSeq: current.meta.viewStateSeq ?? 0,
           revision: current.meta.revision,
-          bundleCid: current.meta.bundle.cid,
+          bundleCid: current.meta.bundleCid,
         };
         return {
           content: [{ type: "text", text: JSON.stringify(payload) }],
@@ -349,8 +236,8 @@ export function createViewerMcpServer<Model>(
     tools.push({
       name: "set_view_state",
       description: viewStateDecl.description
-        ? `Update the view-level state (non-persistent; does not change document revision, dirty state, or confirmedCid) and sync all open Views. ${viewStateDecl.description}`
-        : "Update the view-level state (non-persistent; does not change document revision, dirty state, or confirmedCid) and sync all open Views.",
+        ? `Update the view-level state (non-persistent; does not change document revision) and sync all open Views. ${viewStateDecl.description}`
+        : "Update the view-level state (non-persistent; does not change document revision) and sync all open Views.",
       inputSchema: setViewStateInputSchema,
       visibility: ["model", "app"],
       handler: (input) => {
@@ -361,7 +248,7 @@ export function createViewerMcpServer<Model>(
             viewState: next.meta.viewState,
             viewStateSeq: next.meta.viewStateSeq ?? 0,
             revision: next.meta.revision,
-            bundleCid: next.meta.bundle.cid,
+            bundleCid: next.meta.bundleCid,
           };
           return {
             isError: false,
@@ -395,117 +282,15 @@ export function createViewerMcpServer<Model>(
     },
   });
 
-  tools.push({
-    name: "close",
-    description:
-      "Gracefully close the viewer session and submit the last confirmed Checkpoint CID (or inputCid if never saved).",
-    inputSchema: emptyInputSchema,
-    visibility: ["app"],
-    handler: async (_input, context) => {
-      try {
-        const outcome = await session.close(
-          context.signal ? { signal: context.signal } : {},
-        );
-        const payload: Record<string, unknown> = { ...outcome };
-        const text =
-          outcome.status === "closed"
-            ? `Session closed at revision ${String(outcome.revision)}: ${outcome.bundleCid}`
-            : `Session ended with status: ${outcome.status}`;
-        return {
-          content: [{ type: "text", text }],
-          structuredContent: payload,
-        };
-      } catch (error) {
-        return formatErrorResult(error);
-      }
+  const layer1App: Layer1McpAppDefinition = {
+    serverInfo: {
+      name: viewer.name,
+      version: viewer.version,
     },
-  });
-
-  tools.push({
-    name: "session_suspend",
-    description:
-      "Internal host suspend hook: preserve dirty edits as a local draft if supported, then submit confirmedCid and close.",
-    inputSchema: emptyInputSchema,
-    visibility: ["app"],
-    handler: async (_input, context) => {
-      try {
-        const outcome = await session.suspendAndClose(
-          context.signal ? { signal: context.signal } : {},
-        );
-        const payload: Record<string, unknown> = { ...outcome };
-        const text =
-          outcome.status === "closed"
-            ? `Session suspended and closed at revision ${String(outcome.revision)}: ${outcome.bundleCid}`
-            : `Session ended with status: ${outcome.status}`;
-        return {
-          content: [{ type: "text", text }],
-          structuredContent: payload,
-        };
-      } catch (error) {
-        return formatErrorResult(error);
-      }
-    },
-  });
-
-  if (session.pendingDraft !== null) {
-    if (!session.readOnly) {
-      tools.push({
-        name: "restore_draft",
-        description:
-          "Restore the pending local draft into memory without advancing confirmedCid.",
-        inputSchema: emptyInputSchema,
-        visibility: ["model"],
-        handler: async (_input, context) => {
-          try {
-            const restored = await session.restoreDraft(
-              context.signal ? { signal: context.signal } : {},
-            );
-            const payload: Record<string, unknown> = {
-              model: restored.model,
-              meta: restored.meta,
-            };
-            return {
-              content: [{ type: "text", text: JSON.stringify(payload) }],
-              structuredContent: payload,
-            };
-          } catch (error) {
-            return formatErrorResult(error);
-          }
-        },
-      });
-    }
-
-    tools.push({
-      name: "discard_draft",
-      description: "Discard the pending local draft for this session.",
-      inputSchema: emptyInputSchema,
-      visibility: ["model"],
-      handler: async (_input, context) => {
-        try {
-          const next = await session.discardDraft(
-            context.signal ? { signal: context.signal } : {},
-          );
-          const payload: Record<string, unknown> = {
-            model: next.model,
-            meta: next.meta,
-          };
-          return {
-            content: [{ type: "text", text: JSON.stringify(payload) }],
-            structuredContent: payload,
-          };
-        } catch (error) {
-          return formatErrorResult(error);
-        }
-      },
-    });
-  }
-
-  const layer1Definition: Layer1McpAppDefinition = {
-    serverInfo: { name: viewer.name, version: viewer.version },
     ...(viewer.assetRoot !== undefined ? { assetRoot: viewer.assetRoot } : {}),
     views,
     tools,
   };
 
-  return createLayer1McpAppServer(layer1Definition, options);
+  return createLayer1McpAppServer(layer1App, options);
 }

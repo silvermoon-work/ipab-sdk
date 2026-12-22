@@ -1,9 +1,9 @@
 # @ipab/web-app-sdk
 
-A standalone local Web App SDK for **trusted Node IPAB Apps** that need a
-self-hosted local browser UI independent of MCP or Open workflows. Requires
-Node.js >=22.20.0. Built on Layer 0
+A standalone local Web App SDK for **trusted Node IPAB Apps** running on Kernel
+ABI 1.0.0 via
 [`@ipab/app-sdk`](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/app-sdk/README.md).
+Requires Node.js >=22.20.0.
 
 This is not a Node sandbox and does not make an untrusted application safe. The
 browser author page runs in an opaque `sandbox="allow-scripts allow-forms"`
@@ -15,9 +15,7 @@ prohibit network form navigation.
 An optional `renderFrontend({ signal }): Promise<string>` hook replaces only
 `/frame/index.html` with dynamically rendered HTML (maximum 8 MiB, `no-store`).
 It retains the opaque iframe and asset CSP; static assets remain immutable.
-Failures produce HTTP 500 and a backend diagnostic. The default static path is
-unchanged. Apps that need dynamic HTML or SSR can use this hook rather than
-rendering only the static shell.
+Failures produce HTTP 500 and a backend diagnostic.
 
 ```ts
 import { defineWebAppMethod, runWebApp } from "@ipab/web-app-sdk";
@@ -30,8 +28,6 @@ const text = {
 };
 
 await runWebApp({
-  // Optional: omit to use globalThis.ipab via @ipab/app-sdk getAppContext(),
-  // or pass an explicit IpabAppContext.
   frontendRoot: "resources/web",
   handlers: {
     greet: defineWebAppMethod({
@@ -47,6 +43,26 @@ await runWebApp({
 });
 ```
 
+## Kernel ABI 1.0.0 Control Protocol
+
+`createWebKernelApp(options)` returns a `KernelApp` (`start`, `request`, `stop`)
+and `runWebApp(options)` delegates directly to `runKernelApp(...)` from
+`@ipab/app-sdk`:
+
+- **`{"op":"web.start"}`** binds `127.0.0.1:0` (idempotent if already running)
+  and replies with `{"ok":true,"url":"http://127.0.0.1:<port>/"}`. The URL is
+  never printed to `stdout`, `stderr`, or `onDiagnostic`.
+- **Asset streaming**: streams static frontend assets from the App Bundle via
+  `ctx.client.downloadFile({ target: { root: appCid, path: "/..." } })` using
+  `--app-cid` from `ctx.argv` or `options.appCid`, or a custom
+  `options.readAsset(path, signal)` reader.
+- **Browser launch**: `openBrowser` defaults to `false` under Kernel ABI 1.0.0
+  so the Host controls browser opening; `--no-open` in `ctx.argv` always
+  disables launching.
+- **Single-phase `stop()`**: closes the HTTP server, aborts active calls,
+  streams, and polls, and force-destroys remaining sockets within
+  `shutdownTimeoutMs` (default `2500` ms, max `3000` ms).
+
 The author browser entry is bundled locally with Vite using `base: "./"`:
 
 ```ts
@@ -58,7 +74,6 @@ const controller = new AbortController();
 const greeting = await app.request("greet", "Ada", {
   signal: controller.signal,
 });
-// controller.abort() cancels only this call.
 unsubscribe();
 app.close();
 ```
@@ -71,67 +86,12 @@ sessions. Individual methods may opt into larger responses via
 `maxResponseBytes` (up to 8 MiB) and `maxResponseNodes` (up to 65,536) while
 keeping requests bounded to 64 KiB. Oversized method payloads return fixed
 `RequestTooLarge` or `ResponseTooLarge` errors without exposing backend
-exception text. Events are bounded to 64 queued messages and 64 KiB total. There
-is no generic filesystem or CID proxy: Apps that serve dynamic images, media, or
-downloads opt into `readResource` (exposed at `GET /resources/<path>` with
+exception text. Events are bounded to 64 queued messages and 64 KiB total. Apps
+that serve dynamic images, media, or downloads opt into `readResource` (exposed
+at `GET /resources/<path>` with
 `Content-Security-Policy: default-src 'none'; sandbox` and streaming
 backpressure), and browser frontends may request host-mediated attachment
 downloads via `connection.download("/resources/...")`.
 
-The author frame permits same-origin and `blob:` image and audio/video playback
-so Apps can stream Bundle media via `readResource` or explicit handlers. It does
-not permit remote media URLs, arbitrary fetches, workers or nested frames. The
-host uses a device-width viewport so responsive layouts inside the opaque frame
-receive the actual mobile width rather than a scaled desktop viewport.
-
-`runWebApp` binds `127.0.0.1` at a random port and returns `Promise<void>`. Its
-`onDiagnostic(message)` callback (default `console.error`) reports a URL
-**waiting for frontend connection**, not a claim that the frontend rendered. By
-default, the ready server launches that URL in the system browser using `open`
-on macOS, `rundll32.exe` on Windows, or `xdg-open` on Linux. Set
-`openBrowser: false` to disable launching programmatically. The framework also
-recognises the reserved App argument `--no-open`: `ipab exec APP --no-open` (no
-extra `--` is needed). This argument takes precedence over `openBrowser`,
-including in existing Apps rebuilt with this framework. Launch failures report a
-diagnostic with the URL and leave the server available for manual access; a
-successful launcher exit does not prove the page rendered. An optional `signal`,
-SIGINT or SIGTERM aborts active calls, closes HTTP connections and rejects with
-`AbortError`; cleanup errors reject explicitly. The App owns its context and
-must close it separately. Handlers must cooperate with the per-call abort
-signal: uncooperative arbitrary Node work cannot be forcibly stopped.
-
-Each host tab has an independent random session. The process stays alive before
-the first handshake; after the last disconnect it allows three seconds for a
-reconnecting tab, then closes. Polling renews a 30-second lease to clean up tabs
-that disappear without a disconnect. Individual calls time out after 30 seconds.
-Host pagehide and `app.close()` disconnect. A reloaded author iframe should
-reload the host page too; a host grants only one port.
-
-Optional service-owner hooks leave all defaults above unchanged:
-`onListening(url)` runs after the listener is available (not after hydration);
-`closeOnLastDisconnect: false` keeps the server alive after the last tab/lease;
-`handleSignals: false` lets an enclosing owner manage process signals instead.
-That owner must provide cancellation and await cleanup. For MCP or Open Apps
-that participate in Agent Host workflows, use
-[`@ipab/mcp-apps-sdk`](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/mcp-apps-sdk/README.md)
-or
-[`@ipab/open-sdk`](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/open-sdk/README.md)
-instead.
-
-Only safe relative paths below the configured bundle frontend root are read.
-`/frame/index.html` and relative `./assets/*` work without rewriting Vite
-output. HTML, JavaScript, CSS, JSON, common raster images, icons and WOFF fonts
-have explicit MIME types; other types are refused. CSP blocks remote resources,
-arbitrary network calls, nested frames and workers; no CDN or remote fallback
-exists. Static assets are immutable with `Access-Control-Allow-Origin: null` for
-opaque module imports. The host API requires its exact Host and Origin plus a
-non-simple secret custom header; it provides no API CORS/preflight permission.
-The author talks only over a transferred MessagePort, not directly to HTTP.
-
 Development: `pnpm --filter @ipab/web-app-sdk build`, `typecheck`, `test`, and
-`test-coverage` use the shared runner/configuration. Tests cover actual HTTP,
-browser port behavior and serialized framework code via Node VM. End-to-end
-browser validation should open the reported host URL, wait for the author
-handshake, call a handler, observe an event and cancellation, verify
-opaque-frame module loading, then close the browser tab and await the server
-lifecycle.
+`test-coverage` use the shared runner/configuration.

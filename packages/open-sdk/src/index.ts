@@ -1,8 +1,79 @@
-export * from "./declarations.js";
+export {
+  defineEditor,
+  defineViewer,
+  isOpenSavePatch,
+  supportedTypes,
+  type BundleCodec,
+  type BundleTypeDefinition,
+  type EditorDefinition,
+  type EditorOperator,
+  type EditorViewDeclaration,
+  type OpenBundleReader,
+  type OpenFilePatch,
+  type OpenOperationOptions,
+  type OpenSavePatch,
+  type SchemaParser,
+  type SupportedViewerType,
+  type ViewerDefinition,
+  type ViewerQuery,
+  type ViewerQueryContext,
+  type ViewerViewDeclaration,
+} from "./declarations.js";
+export {
+  createKernelBundleLoader,
+  createKernelOpenStorage,
+  createNamespaceSubmitHandler,
+  type KernelBundleLoaderOptions,
+  type KernelOpenStorageOptions,
+  type NamespaceSubmitHandlerOptions,
+  type OpenStorage,
+  type ViewerBundleLoader,
+} from "./host.js";
+export {
+  createAppAssetReader,
+  createEditorMcpServer,
+  createViewerMcpServer,
+  type CreateEditorMcpServerOptions,
+  type CreateMcpAppServerOptions,
+  type ReadAppAsset,
+} from "./mcp-apps/index.js";
 export {
   createCardPreviewPatch,
+  pathsConflict,
+  validateCardPreviewPath,
+  type CardPreviewFilePatch,
   type CardPreviewPatchInput,
 } from "./preview.js";
-export * from "./session.js";
-export * from "./host.js";
-export * from "./run.js";
+export {
+  createEditorKernelApp,
+  createViewerKernelApp,
+  parseOpenInput,
+  parseViewerInput,
+  runEditor,
+  runViewer,
+  type RunEditorOptions,
+  type RunViewerOptions,
+} from "./run.js";
+export {
+  createOpenSession,
+  type CreateOpenSessionOptions,
+  type OpenApplyOptions,
+  type OpenDeriveHandler,
+  type OpenDeriveResult,
+  type OpenSession,
+  type OpenSessionMeta,
+  type OpenSessionState,
+  type OpenSessionStatus,
+  type OpenSubmitHandler,
+  type OpenSubmitOptions,
+  type OpenSubmitOutcome,
+  type OpenSubmitResult,
+} from "./session.js";
+export {
+  createViewerSession,
+  type CreateViewerSessionOptions,
+  type ViewerBundleInfo,
+  type ViewerSession,
+  type ViewerSessionMeta,
+  type ViewerSessionState,
+} from "@ipab/viewer-sdk";

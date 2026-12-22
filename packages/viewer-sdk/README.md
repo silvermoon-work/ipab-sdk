@@ -1,45 +1,41 @@
 # `@ipab/viewer-sdk`
 
-Layer 2 IPAB Viewer SDK: read-only human viewing in the browser, structured
-pointing/selection feedback, and Agent-driven editing with in-place live session
-sync.
+Layer 2 IPAB Viewer SDK: strictly read-only Bundle viewing in the browser and
+MCP Apps hosts on top of `@ipab/app-sdk` (Kernel ABI 1.0) and
+`@ipab/mcp-apps-sdk`.
 
 ## Architecture
 
-`@ipab/viewer-sdk` unifies viewing and Agent-driven editing into a single
-`defineViewer` / `createViewerSession` / `runViewer` model with strict
-capability separation across three state layers:
+`@ipab/viewer-sdk` provides a read-only `defineViewer` / `createViewerSession` /
+`runViewer` model with strict separation across three state layers:
 
-- **Document `model` (persistent, revisioned)**: Decoded from an immutable
-  Bundle via `codecs`, mutated exclusively by Agent `operators` and committed
-  with `save` (bumping `revision`, `dirty`, and `confirmedCid`).
-- **View-level `viewState` (bidirectional, non-dirty)**: Optional UI/navigation
-  state declared via `viewState: { schema, initial, description? }`, readable
-  and writable by both the Agent (`get_view_state` / `set_view_state`) and the
-  Browser View (`runtime.setViewState(...)`), synced via `meta.viewState` /
-  `meta.viewStateSeq` without changing `revision`, `dirty`, or `confirmedCid`,
-  and re-initialized on `load_bundle`.
-- **Citations (`citations`, non-dirty)**: Human/Agent pointing and selection
-  layer managed by `mountViewerSelection` (`data-ipab-target` DOM strategy or
-  custom strategy) and Agent `set_citations`, syncing `[1]`, `[2]` references
-  via standard MCP Apps `ui/update-model-context`.
+- **Document `model` (immutable, read-only)**: Decoded once from an immutable
+  Bundle CID via read-only `codecs` (`load(bundle, ctx)`). No mutation
+  operators, drafts, checkpoints, or write tools exist in `@ipab/viewer-sdk`;
+  use `@ipab/open-sdk/editor` for editing, deriving, and submitting Bundles.
+- **View-level `viewState` (bidirectional, non-persistent)**: Optional
+  UI/navigation state declared via
+  `viewState: { schema, initial, description? }`, readable and writable by both
+  the Agent (`get_view_state` / `set_view_state`) and the Browser View
+  (`runtime.setViewState(...)`), synced via `meta.viewState` /
+  `meta.viewStateSeq` without mutating the Bundle.
+- **Citations (`citations`, non-persistent)**: Human/Agent pointing and
+  selection layer managed by `mountViewerSelection` (`data-ipab-target` DOM
+  strategy or custom strategy) and Agent `set_citations`, syncing `[1]`, `[2]`
+  references via standard MCP Apps `ui/update-model-context`.
 
 - **Human View (Browser, `@ipab/viewer-sdk/view`)**: Read-only rendering of
   `session_state` (`model` + `meta`), read-only `queries`, optional
   `setViewState`, lifecycle hooks (`close`), and citation-based selection via
   `mountViewerSelection`.
-- **Agent / Model (Node MCP Server, `@ipab/viewer-sdk`)**: Full access to
-  read-only `queries` and optional `get_view_state` / `set_view_state`
-  (`visibility: ["model", "app"]`), plus exclusive `visibility: ["model"]`
-  access to write `operators`, `save`, `load_bundle`, `set_citations`,
-  `restore_draft`, and `discard_draft`.
-- **In-Place Live Sync (`load_bundle`)**: When an Agent produces or receives a
-  new Bundle CID, calling `load_bundle({ bundleCid })` validates the CID,
-  decodes it through the matching declared codec, atomically updates the session
-  state (and re-evaluates `viewState.initial` when declared), increments
-  `revision`, and reports the update so the host pushes
-  `ui/notifications/session-updated` to refresh the open View in-place without
-  reopening.
+- **Agent / Model (Node MCP Server, `@ipab/viewer-sdk`)**: Read-only `queries`
+  and optional `get_view_state` / `set_view_state`
+  (`visibility: ["model", "app"]`), `set_citations` (`visibility: ["model"]`),
+  and `session_state` (`visibility: ["app"]`).
+- **Kernel ABI 1.0 Integration**: `runViewer` runs on `@ipab/mcp-apps-sdk`'s
+  `runMcpApp` over Kernel JSON-RPC, loading the target Bundle via
+  `createKernelBundleLoader(ctx.client)` (`content.inspect` / `content.list` /
+  `downloadFile`) and serving `ui://` assets from `appCid` via `content.open`.
 
 ## Node Entry (`@ipab/viewer-sdk`)
 
@@ -66,13 +62,6 @@ const viewer = defineViewer({
           typeof DocModel
         >;
       },
-      save(model, { bundle }) {
-        return {
-          [bundle.manifest.entry]: new TextEncoder().encode(
-            JSON.stringify(model),
-          ),
-        };
-      },
     },
   ],
   queries: {
@@ -88,22 +77,6 @@ const viewer = defineViewer({
               text: `${model.title} (${model.body.length} chars)`,
             },
           ],
-        };
-      },
-    },
-  },
-  operators: {
-    set_title: {
-      description: "Update the document title",
-      input: z.object({ title: z.string().min(1) }).strict(),
-      apply(prev, input) {
-        return {
-          model: { ...prev, title: input.title },
-          result: {
-            content: [
-              { type: "text", text: `Updated title to ${input.title}` },
-            ],
-          },
         };
       },
     },

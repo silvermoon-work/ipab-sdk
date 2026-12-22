@@ -92,8 +92,8 @@ for (const siblingName of [
   );
   assert.equal(
     siblingAppSdkPkg.version,
-    "0.1.0",
-    `${siblingName} must resolve @ipab/app-sdk@0.1.0, got ${siblingAppSdkPkg.version}`,
+    "0.2.0-rc.0",
+    `${siblingName} must resolve @ipab/app-sdk@0.2.0-rc.0, got ${siblingAppSdkPkg.version}`,
   );
 }
 

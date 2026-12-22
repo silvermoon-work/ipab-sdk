@@ -102,17 +102,3 @@ export function cloneToolResult(value: unknown): CallToolResult {
   }
   return structuredClone(value) as CallToolResult;
 }
-
-export function operatorEnvelope(value: unknown): {
-  readonly model: unknown;
-  readonly result?: unknown;
-} {
-  if (!isPlainObject(value))
-    throw new Error("Operator must return { model, result? }");
-  const model = Object.getOwnPropertyDescriptor(value, "model");
-  const result = Object.getOwnPropertyDescriptor(value, "result");
-  if (!model || !("value" in model) || (result && !("value" in result))) {
-    throw new Error("Operator must return data properties { model, result? }");
-  }
-  return { model: model.value, ...(result ? { result: result.value } : {}) };
-}

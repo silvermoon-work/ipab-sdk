@@ -1,19 +1,7 @@
-import {
-  getAppContext,
-  IpabAbiError,
-  registerShutdownHandler,
-  type OpenChannelOptions,
-} from "@ipab/app-sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import {
-  createAppAssetReader,
-  normalizeAssetPath,
-  normalizeAssetRoot,
-} from "./assets.js";
-import { createIpabChannelTransport } from "./transport.js";
+import { normalizeAssetPath, normalizeAssetRoot } from "./assets.js";
 import {
   DEFAULT_MCP_APP_ASSET_ROOT,
-  IPAB_MCP_CHANNEL_NAME,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
   type CreateMcpAppServerOptions,
@@ -24,18 +12,12 @@ import {
   type McpAppViewRenderContext,
   type McpAppVisibility,
   type NormalizedMcpAppCsp,
-  type RunningMcpApp,
-  type StartMcpAppOptions,
 } from "./types.js";
 
 const DEFAULT_VISIBILITY: readonly McpAppVisibility[] = Object.freeze([
   "model",
   "app",
 ]);
-
-function isAborted(signal: AbortSignal): boolean {
-  return signal.aborted;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -375,182 +357,4 @@ export function createMcpAppServer(
     options.readAppAsset ? { readAppAsset: options.readAppAsset } : {},
   );
   return server;
-}
-
-export async function startMcpApp(
-  options: StartMcpAppOptions,
-): Promise<RunningMcpApp> {
-  const context = options.context ?? getAppContext({ minAbiVersion: 1 });
-
-  if (context.abiVersion < 1) {
-    throw new IpabAbiError(
-      "ABI_UNSUPPORTED",
-      `IPAB ABI version ${String(context.abiVersion)} is below required minimum version 1 for MCP Apps.`,
-    );
-  }
-
-  if (!context.capabilities.has("channels")) {
-    throw new IpabAbiError(
-      "CHANNEL_UNSUPPORTED",
-      'IPAB runtime does not support the "channels" capability required for MCP Apps.',
-    );
-  }
-
-  const signal = options.signal;
-  if (signal?.aborted) {
-    throw new IpabAbiError(
-      "OPERATION_ABORTED",
-      "MCP App startup was aborted.",
-      { cause: signal.reason },
-    );
-  }
-
-  const openOptions: OpenChannelOptions = {
-    ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
-    ...(signal !== undefined ? { signal } : {}),
-  };
-
-  const channel = await context.openChannel(IPAB_MCP_CHANNEL_NAME, openOptions);
-  const readAppAsset = createAppAssetReader(
-    context,
-    options.maxAssetBytes !== undefined
-      ? { maxBytes: options.maxAssetBytes }
-      : undefined,
-  );
-  const server = createMcpAppServer(options.mcpApp, { readAppAsset });
-  const transport = createIpabChannelTransport(channel);
-
-  async function cleanupStartup(reason: string): Promise<void> {
-    await Promise.allSettled([
-      server.close(),
-      channel.closed ? Promise.resolve() : channel.close(reason),
-    ]);
-  }
-
-  if (signal?.aborted) {
-    await cleanupStartup("startup-aborted");
-    throw new IpabAbiError(
-      "OPERATION_ABORTED",
-      "MCP App startup was aborted before transport connect.",
-      { cause: signal.reason },
-    );
-  }
-
-  let onAbort: (() => void) | undefined;
-  try {
-    const connectPromise = server.connect(transport);
-    if (signal) {
-      const abortPromise = new Promise<never>((_, reject) => {
-        onAbort = () => {
-          reject(
-            new IpabAbiError(
-              "OPERATION_ABORTED",
-              "MCP App startup was aborted while connecting transport.",
-              { cause: signal.reason },
-            ),
-          );
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-      });
-      await Promise.race([connectPromise, abortPromise]);
-    } else {
-      await connectPromise;
-    }
-  } catch (error) {
-    await cleanupStartup("startup-failed");
-    throw error;
-  } finally {
-    if (signal && onAbort) {
-      signal.removeEventListener("abort", onAbort);
-    }
-  }
-
-  let resolveClosed!: () => void;
-  const closed = new Promise<void>((resolve) => {
-    resolveClosed = resolve;
-  });
-
-  let closePromise: Promise<void> | undefined;
-  let unsubChannelClose: (() => void) | undefined;
-  let unsubShutdown: (() => void) | undefined;
-
-  function disposeShutdown(): void {
-    const dispose = unsubShutdown;
-    unsubShutdown = undefined;
-    dispose?.();
-  }
-
-  function close(reason?: string): Promise<void> {
-    if (closePromise) {
-      return closePromise;
-    }
-    const unsub = unsubChannelClose;
-    unsubChannelClose = undefined;
-    unsub?.();
-
-    closePromise = (async () => {
-      try {
-        await Promise.allSettled([server.close()]);
-        if (!channel.closed) {
-          await Promise.allSettled([channel.close(reason)]);
-        }
-      } finally {
-        disposeShutdown();
-        resolveClosed();
-      }
-    })();
-
-    return closePromise;
-  }
-
-  try {
-    unsubShutdown = registerShutdownHandler(context, async (request) => {
-      let customReason: string | undefined;
-      let customCode: string | undefined;
-      let customFinalize: (() => Promise<void> | void) | undefined;
-
-      if (options.onShutdownRequest) {
-        const decision = await options.onShutdownRequest(request);
-        if (decision !== undefined) {
-          if (!decision.accepted) {
-            return decision;
-          }
-          customReason = decision.reason;
-          customCode = decision.code;
-          customFinalize = decision.finalize;
-        }
-      }
-
-      return {
-        accepted: true,
-        ...(customReason !== undefined ? { reason: customReason } : {}),
-        code: customCode ?? "CLEAN_CLOSE",
-        finalize: async () => {
-          if (isAborted(request.signal)) return;
-          await customFinalize?.();
-          if (isAborted(request.signal)) return;
-          await close("shutdown_negotiation");
-        },
-      };
-    });
-
-    unsubChannelClose = channel.onClose(() => {
-      void close();
-    });
-  } catch (error) {
-    disposeShutdown();
-    await cleanupStartup("startup-failed");
-    throw error;
-  }
-
-  if (channel.closed) {
-    void close();
-  }
-
-  return {
-    channel,
-    server,
-    closed,
-    close,
-  };
 }

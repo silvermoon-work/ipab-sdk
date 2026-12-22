@@ -2,11 +2,19 @@ import { request as httpRequest } from "node:http";
 import * as processes from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  decodePayloadBytes,
+  encodePayloadBytes,
+  type KernelApp,
+  type KernelAppContext,
+  type KernelClient,
+} from "@ipab/app-sdk";
+import {
+  createWebKernelApp,
   defineWebAppMethod,
-  runWebApp,
+  type CreateWebKernelAppOptions,
   type JsonValue,
-  type RunWebAppOptions,
   type WebAppMethod,
+  type WebStartResponse,
 } from "../src/index.js";
 
 vi.mock("node:child_process", async () => {
@@ -20,16 +28,19 @@ vi.mock("node:child_process", async () => {
   };
 });
 
-const running: { controller: AbortController; finished: Promise<void> }[] = [];
+const running: KernelApp[] = [];
 const argv = process.argv;
 const platformDescriptor = Object.getOwnPropertyDescriptor(
   process,
   "platform",
 )!;
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder();
+
 afterEach(async () => {
-  for (const run of running.splice(0)) {
-    run.controller.abort();
-    await run.finished.catch(() => {});
+  const ctx = createMockKernelContext();
+  for (const app of running.splice(0)) {
+    await Promise.resolve(app.stop?.(ctx)).catch(() => {});
   }
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -37,6 +48,32 @@ afterEach(async () => {
   Object.defineProperty(process, "platform", platformDescriptor);
   process.argv = argv;
 });
+
+function createMockKernelContext(
+  args: readonly string[] = [],
+): KernelAppContext {
+  return {
+    argv: args,
+    client: {} as unknown as KernelClient,
+    signal: new AbortController().signal,
+    emit: () => Promise.resolve(),
+  };
+}
+
+async function sendWebStart(
+  app: KernelApp,
+  ctx: KernelAppContext,
+): Promise<WebStartResponse> {
+  const raw = await app.request(
+    ctx,
+    encodePayloadBytes(
+      UTF8_ENCODER.encode(JSON.stringify({ op: "web.start" })),
+    ),
+  );
+  return JSON.parse(
+    UTF8_DECODER.decode(decodePayloadBytes(raw)),
+  ) as WebStartResponse;
+}
 
 function string(value: unknown): string {
   if (typeof value !== "string") throw new Error("Expected string");
@@ -51,51 +88,45 @@ const echo = defineWebAppMethod({
   },
 });
 
-async function start(overrides: Partial<RunWebAppOptions> = {}) {
-  const controller = new AbortController();
+async function start(
+  overrides: Partial<CreateWebKernelAppOptions> = {},
+  args: readonly string[] = [],
+) {
   const paths: string[] = [];
-  let ready!: (value: string) => void;
-  const urlPromise = new Promise<string>((resolve) => {
-    ready = resolve;
-  });
-  const finished = runWebApp({
-    context: {
-      appCid: "app-cid",
-      readFile(cid, path) {
-        expect(cid).toBe("app-cid");
-        paths.push(path);
-        if (path.endsWith("missing.js"))
-          return Promise.reject(new Error("Missing"));
-        return Promise.resolve(
-          new ReadableStream({
-            start(stream) {
-              stream.enqueue(
-                new TextEncoder().encode(
-                  path.endsWith("index.html")
-                    ? '<script type="module" src="./assets/app.js"></script>'
-                    : "export const x=1",
-                ),
-              );
-              stream.close();
-            },
-          }),
-        );
-      },
+  const ctx = createMockKernelContext(args);
+  const app = createWebKernelApp({
+    readAsset(path) {
+      paths.push(path);
+      if (path.endsWith("missing.js"))
+        return Promise.reject(new Error("Missing"));
+      return Promise.resolve(
+        new ReadableStream({
+          start(stream) {
+            stream.enqueue(
+              new TextEncoder().encode(
+                path.endsWith("index.html")
+                  ? '<script type="module" src="./assets/app.js"></script>'
+                  : "export const x=1",
+              ),
+            );
+            stream.close();
+          },
+        }),
+      );
     },
     frontendRoot: "resources/web",
     openBrowser: false,
     handlers: { echo },
-    signal: controller.signal,
     ...overrides,
-    onDiagnostic(message) {
-      const url = message.match(/http:\/\/[^ ]+/)?.[0];
-      if (url) ready(url);
-      overrides.onDiagnostic?.(message);
-    },
   });
-  void finished.catch(() => {});
-  running.push({ controller, finished });
-  const url = await urlPromise;
+  running.push(app);
+  const started = await sendWebStart(app, ctx);
+  if (!started.ok) {
+    throw new Error(
+      `web.start failed: ${started.error.code} ${started.error.message}`,
+    );
+  }
+  const url = started.url;
   const page = await fetch(url).then((response) => response.text());
   const secret = page.match(/nonce="([^"]+)"/)![1]!;
   async function post(path: string, value: unknown) {
@@ -116,7 +147,15 @@ async function start(overrides: Partial<RunWebAppOptions> = {}) {
   async function session() {
     return (await post("/session", {})).body.session as string;
   }
-  return { url, page, secret, post, session, paths, controller, finished };
+  return {
+    url,
+    page,
+    secret,
+    post,
+    session,
+    paths,
+    stop: () => app.stop!(ctx),
+  };
 }
 
 describe("local server", { tags: ["release-e2e"] }, () => {
@@ -156,7 +195,7 @@ describe("local server", { tags: ["release-e2e"] }, () => {
     ["darwin", "open", []],
     ["linux", "xdg-open", []],
   ] as const)(
-    "opens the ready URL by default on %s",
+    "opens the ready URL on %s when openBrowser is enabled",
     async (platform, command, prefix) => {
       const original =
         await vi.importActual<typeof processes>("node:child_process");
@@ -164,46 +203,29 @@ describe("local server", { tags: ["release-e2e"] }, () => {
       vi.mocked(processes.spawn).mockImplementation(() =>
         original.spawn(process.execPath, ["-e", ""], { stdio: "ignore" }),
       );
-      const controller = new AbortController();
-      let ready!: (url: string) => void;
-      const urlPromise = new Promise<string>((resolve) => {
-        ready = resolve;
-      });
-      const finished = runWebApp({
-        context: { appCid: "x", readFile: () => Promise.reject(new Error()) },
-        frontendRoot: "web",
-        handlers: {},
-        signal: controller.signal,
-        onDiagnostic(message) {
-          ready(message.match(/http:\/\/[^ ]+/)![0]);
-        },
-      });
-      void finished.catch(() => {});
-      running.push({ controller, finished });
-      const url = await urlPromise;
-      expect((await fetch(url)).status).toBe(200);
+      const app = await start({ openBrowser: true });
+      expect((await fetch(app.url)).status).toBe(200);
       expect(processes.spawn).toHaveBeenCalledExactlyOnceWith(
         command,
-        [...prefix, url],
+        [...prefix, app.url],
         { stdio: "ignore", shell: false },
       );
     },
   );
 
-  it("does not launch a browser when disabled", async () => {
+  it("does not launch a browser by default", async () => {
     await start();
     expect(processes.spawn).not.toHaveBeenCalled();
   });
 
   it("honours --no-open in App arguments even when opening is enabled", async () => {
-    process.argv = [process.execPath, "app.cjs", "--no-open"];
-    const app = await start({ openBrowser: true });
+    const app = await start({ openBrowser: true }, ["--no-open"]);
     expect(processes.spawn).not.toHaveBeenCalled();
     expect((await fetch(app.url)).status).toBe(200);
   });
 
   it.each(["missing", "exit"] as const)(
-    "reports a browser launch %s failure and keeps the URL available",
+    "reports a browser launch %s failure without leaking the URL and keeps the server available",
     async (failure) => {
       const original =
         await vi.importActual<typeof processes>("node:child_process");
@@ -223,9 +245,9 @@ describe("local server", { tags: ["release-e2e"] }, () => {
           expect.stringContaining("Could not open browser"),
         );
       });
-      expect(diagnostic).toHaveBeenLastCalledWith(
-        expect.stringContaining(app.url),
-      );
+      for (const [message] of diagnostic.mock.calls) {
+        expect(String(message)).not.toContain(app.url);
+      }
       expect((await fetch(app.url)).status).toBe(200);
     },
   );
@@ -506,40 +528,36 @@ describe("local server", { tags: ["release-e2e"] }, () => {
 
   it("waits for a first session and closes only after the last reconnect grace", async () => {
     const app = await start({ disconnectGraceMs: 150 });
-    let closed = false;
-    void app.finished.then(() => {
-      closed = true;
-    });
     await new Promise((resolve) => setTimeout(resolve, 250));
-    expect(closed).toBe(false);
+    expect((await fetch(app.url)).status).toBe(200);
     const a = await app.session();
     const b = await app.session();
     await app.post("/disconnect", { session: a });
     await new Promise((resolve) => setTimeout(resolve, 250));
-    expect(closed).toBe(false);
+    expect((await fetch(app.url)).status).toBe(200);
     await app.post("/disconnect", { session: b });
-    await app.finished;
-    expect(closed).toBe(true);
+    await vi.waitFor(async () => {
+      await expect(fetch(app.url)).rejects.toThrow();
+    });
   }, 15_000);
 
-  it("rejects signal cancellation after cleanup and rejects bad root paths", async () => {
+  it("stops cleanly and rejects bad root paths or unbranded handlers", async () => {
     const app = await start();
     const session = await app.session();
     const poll = app.post("/poll", { session }).catch(() => undefined);
-    app.controller.abort();
-    await expect(app.finished).rejects.toMatchObject({ name: "AbortError" });
+    await app.stop();
     await poll;
     expect(await fetch(app.url).catch(() => null)).toBe(null);
-    await expect(
-      runWebApp({
-        context: { appCid: "x", readFile: () => Promise.reject(new Error()) },
+    expect(() =>
+      createWebKernelApp({
+        readAsset: () => Promise.reject(new Error()),
         frontendRoot: "../web",
         handlers: {},
       }),
-    ).rejects.toThrow("Invalid asset");
-    await expect(
-      runWebApp({
-        context: { appCid: "x", readFile: () => Promise.reject(new Error()) },
+    ).toThrow("Invalid asset");
+    expect(() =>
+      createWebKernelApp({
+        readAsset: () => Promise.reject(new Error()),
         frontendRoot: "web",
         handlers: {
           raw: {
@@ -547,52 +565,30 @@ describe("local server", { tags: ["release-e2e"] }, () => {
           } as unknown as WebAppMethod,
         },
       }),
-    ).rejects.toThrow("both parsers");
-    const signal = AbortSignal.abort();
-    await expect(
-      runWebApp({
-        context: { appCid: "x", readFile: () => Promise.reject(new Error()) },
-        frontendRoot: "web",
-        handlers: {},
-        signal,
-      }),
-    ).rejects.toMatchObject({ name: "AbortError" });
-    await expect(
-      runWebApp({
-        context: { appCid: "x", readFile: () => Promise.reject(new Error()) },
-        frontendRoot: "web",
-        handlers: {},
-        onDiagnostic: () => {
-          throw new Error("Diagnostic failed");
-        },
-      }),
-    ).rejects.toThrow("Diagnostic failed");
+    ).toThrow("both parsers");
   });
 
   it("streams backpressured assets and reports reader cleanup failures", async () => {
     const app = await start({
-      context: {
-        appCid: "app-cid",
-        readFile(_cid, path) {
-          return Promise.resolve(
-            new ReadableStream<Uint8Array>({
-              start(stream) {
-                if (path.endsWith("large.js")) {
-                  stream.enqueue(new Uint8Array(256000));
-                  stream.close();
-                } else if (path.endsWith("broken.js")) {
-                  stream.enqueue(new Uint8Array([1]));
-                  setTimeout(() => {
-                    stream.error(new Error("Broken stream"));
-                  }, 20);
-                } else stream.enqueue(new Uint8Array([1]));
-              },
-              cancel() {
-                throw new Error("Reader cleanup failed");
-              },
-            }),
-          );
-        },
+      readAsset(path) {
+        return Promise.resolve(
+          new ReadableStream<Uint8Array>({
+            start(stream) {
+              if (path.endsWith("large.js")) {
+                stream.enqueue(new Uint8Array(256000));
+                stream.close();
+              } else if (path.endsWith("broken.js")) {
+                stream.enqueue(new Uint8Array([1]));
+                setTimeout(() => {
+                  stream.error(new Error("Broken stream"));
+                }, 20);
+              } else stream.enqueue(new Uint8Array([1]));
+            },
+            cancel() {
+              throw new Error("Reader cleanup failed");
+            },
+          }),
+        );
       },
     });
     const large = await fetch(new URL("frame/large.js", app.url));
@@ -601,8 +597,7 @@ describe("local server", { tags: ["release-e2e"] }, () => {
     await expect(broken.arrayBuffer()).rejects.toThrow();
     const response = await fetch(new URL("frame/pending.js", app.url));
     const read = response.arrayBuffer().catch(() => undefined);
-    app.controller.abort();
-    await expect(app.finished).rejects.toThrow("Web App cleanup failed");
+    await expect(app.stop()).rejects.toThrow("Web App cleanup failed");
     await read;
   });
 
@@ -640,7 +635,9 @@ describe("local server", { tags: ["release-e2e"] }, () => {
       code: "Cancelled",
       message: "Cancelled",
     });
-    await app.finished;
+    await vi.waitFor(async () => {
+      await expect(fetch(app.url)).rejects.toThrow();
+    });
     vi.restoreAllMocks();
   });
 

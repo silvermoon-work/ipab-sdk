@@ -68,8 +68,7 @@ function makeMeta(
 ): ViewerSessionMeta {
   return {
     revision: 1,
-    confirmedCid: "bafy-confirmed-1",
-    dirty: false,
+    bundleCid: "bafy-bundle-1",
     readOnly: true,
     status: "open",
     bundle: {
@@ -77,12 +76,6 @@ function makeMeta(
       typeCid: "bafy-type-doc",
       title: "Architecture Spec",
     },
-    target: {
-      uri: "ipab://swarm/doc",
-      writable: true,
-      baseCid: "bafy-base-1",
-    },
-    pendingDraft: null,
     ...overrides,
   };
 }
@@ -349,7 +342,7 @@ describe("@ipab/viewer-sdk/view & bootViewer", { tags: ["unit"] }, () => {
     expect(headlessBridge).toBeDefined();
     headlessBridge.dispose();
 
-    // Live update from Agent operator edit (revision 2, dirty: true)
+    // Live update notification (revision 2)
     harness.sendFromHost({
       jsonrpc: "2.0",
       method: VIEWER_SESSION_UPDATED_NOTIFICATION,
@@ -358,28 +351,24 @@ describe("@ipab/viewer-sdk/view & bootViewer", { tags: ["unit"] }, () => {
         eventSeq: 1,
         status: "open",
         revision: 2,
-        targetBaseCid: "bafy-base-1",
-        confirmedCid: "bafy-confirmed-1",
-        dirty: true,
       },
     });
     await flushMicrotasks();
     respondTool(harness, {
       content: [{ type: "text", text: "ok" }],
       structuredContent: {
-        model: { title: "Agent Edited", version: 2 },
+        model: { title: "Updated Model", version: 2 },
         meta: makeMeta({
           revision: 2,
-          dirty: true,
           bundle: { cid: "bafy-b1", typeCid: "bafy-t" },
         }),
       },
     });
     await flushMicrotasks();
     expect(observed).toHaveLength(1);
-    expect(container.textContent).toBe("Agent Edited@2:bafy-b1");
+    expect(container.textContent).toBe("Updated Model@2:bafy-b1");
 
-    // Live update from Agent load_bundle (revision 3, new bundle.cid + confirmedCid)
+    // Live update with new bundle.cid (revision 3)
     harness.sendFromHost({
       jsonrpc: "2.0",
       method: VIEWER_SESSION_UPDATED_NOTIFICATION,
@@ -388,9 +377,6 @@ describe("@ipab/viewer-sdk/view & bootViewer", { tags: ["unit"] }, () => {
         eventSeq: 2,
         status: "open",
         revision: 3,
-        targetBaseCid: "bafy-base-2",
-        confirmedCid: "bafy-bundle-2",
-        dirty: false,
       },
     });
     await flushMicrotasks();
@@ -400,14 +386,7 @@ describe("@ipab/viewer-sdk/view & bootViewer", { tags: ["unit"] }, () => {
         model: { title: "Switched Bundle", version: 1 },
         meta: makeMeta({
           revision: 3,
-          dirty: false,
-          confirmedCid: "bafy-bundle-2",
           bundle: { cid: "bafy-bundle-2", typeCid: "bafy-t" },
-          target: {
-            uri: "ipab://swarm/doc2",
-            writable: true,
-            baseCid: "bafy-base-2",
-          },
         }),
       },
     });
@@ -415,11 +394,8 @@ describe("@ipab/viewer-sdk/view & bootViewer", { tags: ["unit"] }, () => {
     expect(observed).toHaveLength(2);
     expect(container.textContent).toBe("Switched Bundle@3:bafy-bundle-2");
 
-    // close()
-    const closePromise = runtime.close();
-    await flushMicrotasks();
-    respondTool(harness, { content: [{ type: "text", text: "closed" }] });
-    await closePromise;
+    // close() performs local read-only teardown without calling a write tool
+    await runtime.close();
     expect(runtime.current.meta.status).toBe("closed");
 
     // dispose()
@@ -476,16 +452,7 @@ describe("@ipab/viewer-sdk/view & bootViewer", { tags: ["unit"] }, () => {
     const handle = await booting;
     expect(runtime.current.model.text).toBe("from-text");
 
-    // close() error path
-    const failingClose = runtime.close();
-    await flushMicrotasks();
-    respondTool(harness, {
-      isError: true,
-      content: [{ type: "text", text: "Cannot close yet" }],
-    });
-    await expect(failingClose).rejects.toThrow("Cannot close yet");
-
-    // Terminal notification (crashed -> aborted)
+    // Terminal notification (crashed -> closed)
     harness.sendFromHost({
       jsonrpc: "2.0",
       method: VIEWER_SESSION_UPDATED_NOTIFICATION,
@@ -494,10 +461,9 @@ describe("@ipab/viewer-sdk/view & bootViewer", { tags: ["unit"] }, () => {
         eventSeq: 5,
         status: "crashed",
         revision: 1,
-        targetBaseCid: "bafy-base-1",
       },
     });
-    expect(runtime.current.meta.status).toBe("aborted");
+    expect(runtime.current.meta.status).toBe("closed");
 
     // Refresh error paths (isError and invalid payload during live update)
     const harness2 = setupHostHarness();
@@ -638,6 +604,7 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
           model: { rev: remoteRevision },
           meta: makeMeta({
             revision: remoteRevision,
+            bundleCid: remoteBundleCid,
             bundle: { cid: remoteBundleCid, typeCid: "bafy-t" },
             citations:
               remoteCitationsSeq !== null
@@ -660,10 +627,6 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
       { callTool, closed: false },
       {
         initialRevision: 1,
-        initialTargetBaseCid: "bafy-base-1",
-        initialConfirmedCid: "bafy-confirmed-1",
-        initialDirty: false,
-        initialPendingDraftCid: null,
         initialBundleCid: "bafy-b1",
         initialCitationsSeq: null,
         debounceMs: 50,
@@ -785,10 +748,6 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
     // syncState + manual refresh + error handling
     sub.syncState({
       revision: 3,
-      targetBaseCid: "bafy-base-1",
-      confirmedCid: "bafy-confirmed-1",
-      dirty: false,
-      pendingDraftCid: null,
       bundleCid: "bafy-b2",
     });
     callTool.mockRejectedValueOnce(new Error("network blip"));
@@ -828,7 +787,7 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
         content: [{ type: "text" as const, text: "ok" }],
         structuredContent: {
           model: { rev: 3 },
-          meta: makeMeta({ revision: 3, target: null, pendingDraft: null }),
+          meta: makeMeta({ revision: 3 }),
         },
       });
     });
@@ -851,7 +810,6 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
         eventSeq: 1,
         status: "open",
         revision: 2,
-        targetBaseCid: null,
       },
     });
     // Second notification arrives while first fetch is still pending
@@ -863,7 +821,6 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
         eventSeq: 2,
         status: "open",
         revision: 3,
-        targetBaseCid: null,
       },
     });
 
@@ -871,7 +828,7 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
       content: [{ type: "text", text: "ok" }],
       structuredContent: {
         model: { rev: 2 },
-        meta: makeMeta({ revision: 2, target: null }),
+        meta: makeMeta({ revision: 2 }),
       },
     });
     await flushMicrotasks();
@@ -921,7 +878,7 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
       await flushMicrotasks();
       respondTool(harness, {
         content: [{ type: "text", text: "ok" }],
-        structuredContent: { model: {}, meta: makeMeta({ target: null }) },
+        structuredContent: { model: {}, meta: makeMeta() },
       });
       const handle = await booting;
 
@@ -1079,10 +1036,6 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
       { callTool, closed: false },
       {
         initialRevision: 1,
-        initialTargetBaseCid: "bafy-base-1",
-        initialConfirmedCid: "bafy-confirmed-1",
-        initialDirty: false,
-        initialPendingDraftCid: null,
         initialBundleCid: "bafy-bundle-1",
         initialCitationsSeq: null,
         debounceMs: 0,
@@ -1254,10 +1207,6 @@ describe("subscribeViewerSessionUpdates", { tags: ["unit", "mock"] }, () => {
         { callTool, closed: false },
         {
           initialRevision: 1,
-          initialTargetBaseCid: "bafy-base-1",
-          initialConfirmedCid: "bafy-confirmed-1",
-          initialDirty: false,
-          initialPendingDraftCid: null,
           initialBundleCid: "bafy-bundle-1",
           initialCitationsSeq: null,
           initialViewStateSeq: 0,

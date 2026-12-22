@@ -1,8 +1,8 @@
 {
   "name": "@ipab/viewer-sdk",
-  "version": "0.2.1",
+  "version": "0.3.0-rc.0",
   "private": false,
-  "description": "Layer 2 IPAB Viewer SDK: read-only human viewing, structured pointing/selection feedback, and Agent-driven editing with live session sync.",
+  "description": "Read-only IPAB Viewer SDK for human viewing, structured pointing/selection feedback, and read-only Bundle queries on Kernel ABI 1.0.0.",
   "type": "module",
   "license": "MIT",
   "keywords": [
@@ -55,7 +55,7 @@
     "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
   },
   "dependencies": {
-    "@ipab/app-sdk": "0.1.0",
+    "@ipab/app-sdk": "workspace:*",
     "@ipab/bundle": "catalog:",
     "@ipab/mcp-apps-sdk": "workspace:*",
     "@modelcontextprotocol/sdk": "catalog:",

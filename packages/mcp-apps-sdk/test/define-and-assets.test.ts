@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import type { IpabAppContext, VfsNode } from "@ipab/app-sdk";
+import { Readable } from "node:stream";
+import type { KernelClient } from "@ipab/app-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it, vi } from "vitest";
@@ -11,7 +12,6 @@ import {
   DEFAULT_MCP_APP_ASSET_ROOT,
   defineMcpApp,
   hasMcpAppsUiCapability,
-  IPAB_MCP_CHANNEL_NAME,
   MAX_MCP_APP_ASSET_BYTES,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
@@ -19,55 +19,43 @@ import {
   normalizeAssetPath,
   normalizeAssetRoot,
   normalizeCsp,
+  parseAppCidFromArgv,
+  readBoundedStream,
+  validateAppCid,
 } from "../src/index.js";
 
 const packageRoot = resolve(import.meta.dirname, "..");
+const TEST_APP_CID =
+  "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
 
-function streamFromBytes(bytes: Uint8Array): ReadableStream<Uint8Array> {
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(bytes);
-      controller.close();
-    },
-  });
-}
-
-function createMockContext(
-  files: Readonly<Record<string, Uint8Array | "directory">>,
+function createMockClient(
+  files: Readonly<Record<string, Uint8Array | "missing">>,
 ): {
-  readonly ctx: IpabAppContext;
-  readonly getMock: ReturnType<typeof vi.fn>;
+  readonly client: KernelClient;
+  readonly downloadMock: ReturnType<typeof vi.fn>;
 } {
-  const getMock = vi.fn((_target: string, path?: string): Promise<VfsNode> => {
-    const entry = path !== undefined ? files[path] : undefined;
-    if (entry === undefined) {
-      return Promise.reject(new Error(`Not found: ${String(path)}`));
-    }
-    if (entry === "directory") {
+  const downloadMock = vi.fn(
+    (request: {
+      readonly target: { readonly root: string | null; readonly path: string };
+      readonly signal?: AbortSignal;
+    }) => {
+      const normalized = request.target.path.replace(/^\/+/, "");
+      const entry = files[normalized];
+      if (entry === undefined || entry === "missing") {
+        return Promise.reject(new Error(`Not found: ${request.target.path}`));
+      }
       return Promise.resolve({
-        type: "directory",
-        cid: "bafydir",
-        entries: [],
+        stream: Readable.from([Buffer.from(entry)]),
+        contentLength: entry.byteLength,
       });
-    }
-    return Promise.resolve({
-      type: "file",
-      cid: "bafyfile",
-      size: entry.byteLength,
-      content: streamFromBytes(entry),
-    });
-  });
+    },
+  );
 
-  const ctx: IpabAppContext = {
-    abiVersion: 1,
-    appCid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
-    capabilities: new Set(["vfs", "output", "channels"]),
-    get: getMock,
-    put: vi.fn(),
-    openChannel: vi.fn(),
-  };
+  const client = {
+    downloadFile: downloadMock,
+  } as unknown as KernelClient;
 
-  return { ctx, getMock };
+  return { client, downloadMock };
 }
 
 describe(
@@ -90,6 +78,7 @@ describe(
       expect(Object.keys(manifest.dependencies ?? {}).sort()).toEqual([
         "@ipab/app-sdk",
         "@modelcontextprotocol/sdk",
+        "multiformats",
         "zod",
       ]);
       expect(manifest.exports).toEqual({
@@ -107,7 +96,6 @@ describe(
       expect(MCP_APPS_PROTOCOL_VERSION).toBe("2026-01-26");
       expect(MCP_APPS_EXTENSION_ID).toBe("io.modelcontextprotocol/ui");
       expect(MCP_APPS_MIME_TYPE).toBe("text/html;profile=mcp-app");
-      expect(IPAB_MCP_CHANNEL_NAME).toBe("ipab.mcp");
       expect(MAX_MCP_APP_ASSET_BYTES).toBe(2 * 1024 * 1024);
     });
 
@@ -367,13 +355,30 @@ describe(
       ).toThrow(/invalid visibility/);
     });
 
-    it("reads app assets via Layer 0 context.get + readBoundedStream and rejects unsafe paths", async () => {
+    it("reads app assets via KernelClient.downloadFile + readBoundedStream and validates CIDs", async () => {
       const htmlBytes = new TextEncoder().encode("<html>view</html>");
-      const { ctx, getMock } = createMockContext({
+      const { client, downloadMock } = createMockClient({
         "dist/view.html": htmlBytes,
         "dist/big.bin": new Uint8Array(64),
-        assets: "directory",
       });
+
+      expect(validateAppCid(` ${TEST_APP_CID} `)).toBe(TEST_APP_CID);
+      expect(() => validateAppCid("")).toThrow(/valid CID/);
+      expect(() => validateAppCid("not-a-cid")).toThrow(/valid CID/);
+
+      expect(parseAppCidFromArgv(["--app-cid", TEST_APP_CID])).toEqual({
+        appCid: TEST_APP_CID,
+        restArgv: [],
+      });
+      expect(parseAppCidFromArgv([`--app-cid=${TEST_APP_CID}`])).toEqual({
+        appCid: TEST_APP_CID,
+        restArgv: [],
+      });
+      expect(parseAppCidFromArgv(["--other", "value"])).toEqual({
+        appCid: undefined,
+        restArgv: ["--other", "value"],
+      });
+      expect(() => parseAppCidFromArgv(["--app-cid"])).toThrow(/--app-cid/);
 
       expect(normalizeAssetPath("./dist//view.html")).toBe("dist/view.html");
 
@@ -392,21 +397,35 @@ describe(
         expect(() => normalizeAssetPath(badPath)).toThrow();
       }
 
-      expect(() => createAppAssetReader(ctx, { maxBytes: -1 })).toThrow(
-        /maxBytes/,
-      );
+      expect(() =>
+        createAppAssetReader(client, TEST_APP_CID, { maxBytes: -1 }),
+      ).toThrow(/maxBytes/);
 
-      const reader = createAppAssetReader(ctx, { maxBytes: 32 });
+      const reader = createAppAssetReader(client, TEST_APP_CID, {
+        maxBytes: 32,
+      });
       const loaded = await reader("dist/view.html");
       expect(new TextDecoder().decode(loaded)).toBe("<html>view</html>");
-      expect(getMock).toHaveBeenCalledWith(
-        ctx.appCid,
-        "dist/view.html",
-        undefined,
+      expect(downloadMock).toHaveBeenCalledWith({
+        target: { root: TEST_APP_CID, path: "/dist/view.html" },
+      });
+
+      await expect(reader("assets")).rejects.toThrow(/Not found/);
+      await expect(reader("dist/big.bin")).rejects.toThrow(/exceeds/);
+
+      // Stream that overflows without declaring contentLength
+      const overflowStream = Readable.from([
+        new Uint8Array(10),
+        new Uint8Array(10),
+      ]);
+      await expect(readBoundedStream(overflowStream, 15)).rejects.toThrow(
+        /exceeded/,
       );
 
-      await expect(reader("assets")).rejects.toThrow(/directory/);
-      await expect(reader("dist/big.bin")).rejects.toThrow(/exceeded/);
+      // Multi-chunk string + Uint8Array stream
+      const multiChunk = Readable.from(["hello ", Buffer.from("world")]);
+      const combined = await readBoundedStream(multiChunk, 64);
+      expect(new TextDecoder().decode(combined)).toBe("hello world");
 
       const ac = new AbortController();
       ac.abort(new Error("user cancelled"));
@@ -417,8 +436,10 @@ describe(
 
     it("registers views, tools, _meta, and custom resources on McpServer", async () => {
       const htmlBytes = new TextEncoder().encode("<html>from-asset</html>");
-      const { ctx } = createMockContext({ "dist/view.html": htmlBytes });
-      const readAppAsset = createAppAssetReader(ctx);
+      const { client: mockClient } = createMockClient({
+        "dist/view.html": htmlBytes,
+      });
+      const readAppAsset = createAppAssetReader(mockClient, TEST_APP_CID);
       let receivedSignal: AbortSignal | undefined;
 
       const app = defineMcpApp({
@@ -854,14 +875,14 @@ describe(
       expect(() => createMcpAppServer(emptyViewDef)).toThrow(/EmptyView/);
 
       const enc = new TextEncoder();
-      const { ctx, getMock } = createMockContext({
+      const { client: mockClient, downloadMock } = createMockClient({
         "resources/mcp/default-rel.html": enc.encode(
           "<html>default-rel</html>",
         ),
         "resources/ui/custom-rel.html": enc.encode("<html>custom-rel</html>"),
         "resources/ui/bundle-rel.html": enc.encode("<html>bundle-rel</html>"),
       });
-      const readAppAsset = createAppAssetReader(ctx);
+      const readAppAsset = createAppAssetReader(mockClient, TEST_APP_CID);
 
       const app = defineMcpApp({
         serverInfo: { name: "default-render", version: "1.0.0" },
@@ -920,21 +941,25 @@ describe(
           text: "<html>custom-override</html>",
         });
 
-        expect(getMock).toHaveBeenCalledTimes(3);
-        const calledPaths = getMock.mock.calls.map(
-          (call: readonly unknown[]) => call[1],
+        expect(downloadMock).toHaveBeenCalledTimes(3);
+        const calledPaths = downloadMock.mock.calls.map(
+          (call: readonly unknown[]) =>
+            (call[0] as { readonly target: { readonly path: string } }).target
+              .path,
         );
         expect(calledPaths).toEqual([
-          "resources/mcp/default-rel.html",
-          "resources/ui/custom-rel.html",
-          "resources/ui/bundle-rel.html",
+          "/resources/mcp/default-rel.html",
+          "/resources/ui/custom-rel.html",
+          "/resources/ui/bundle-rel.html",
         ]);
-        for (const call of getMock.mock
+        for (const call of downloadMock.mock
           .calls as readonly (readonly unknown[])[]) {
-          expect(call[0]).toBe(ctx.appCid);
-          expect(
-            (call[2] as { signal?: unknown } | undefined)?.signal,
-          ).toBeInstanceOf(AbortSignal);
+          const req = call[0] as {
+            readonly target: { readonly root: string };
+            readonly signal?: unknown;
+          };
+          expect(req.target.root).toBe(TEST_APP_CID);
+          expect(req.signal).toBeInstanceOf(AbortSignal);
         }
       } finally {
         await client.close();

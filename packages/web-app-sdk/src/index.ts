@@ -5,14 +5,17 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
+import type { Socket } from "node:net";
+import type { Readable } from "node:stream";
 import {
-  getAppContext,
-  hasShutdownNegotiation,
-  registerShutdownHandler,
-  type IpabAppContext,
-  type IpabShutdownNegotiationExtension,
-  type ShutdownRequestHandler,
+  decodePayloadBytes,
+  encodePayloadBytes,
+  runKernelApp,
+  type KernelApp,
+  type KernelAppContext,
+  type Payload,
 } from "@ipab/app-sdk";
+import { CID } from "multiformats/cid";
 import { hostPage } from "./host.js";
 import {
   errorReply,
@@ -29,12 +32,6 @@ import {
   type JsonValue,
 } from "./protocol.js";
 
-export type {
-  ShutdownDecision,
-  ShutdownRequest,
-  ShutdownRequestHandler,
-  ShutdownRequestReason,
-} from "@ipab/app-sdk";
 export type { JsonValue, BackendEvent, JsonLimits } from "./protocol.js";
 export {
   MAX_BYTES,
@@ -42,6 +39,12 @@ export {
   MAX_METHOD_RESPONSE_NODES,
   PayloadLimitError,
 } from "./protocol.js";
+
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 2_500;
+const MAX_SHUTDOWN_TIMEOUT_MS = 3_000;
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const UTF8_ENCODER = new TextEncoder();
+
 export interface Parser<T extends JsonValue> {
   parse(value: unknown): T;
 }
@@ -149,43 +152,136 @@ export function defineWebAppMethod<
     },
   };
 }
+
+export type WebAppAssetStream = Readable | ReadableStream<Uint8Array>;
+
+export type WebAppAssetReader = (
+  path: string,
+  options: { readonly signal: AbortSignal },
+) => Promise<WebAppAssetStream>;
+
 export interface WebAppResource {
   readonly contentType: string;
-  readonly body: ReadableStream<Uint8Array> | Uint8Array | string;
+  readonly body: WebAppAssetStream | Uint8Array | string;
   readonly contentLength?: number;
   readonly cacheControl?: string;
   readonly filename?: string;
 }
-export interface WebAppContext {
-  appCid: string;
-  readFile(
-    rootCid: string,
-    path: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<ReadableStream<Uint8Array>>;
+
+export interface WebStartRequest {
+  readonly op: "web.start";
 }
-export interface RunWebAppOptions {
-  context?: WebAppContext | IpabAppContext;
-  frontendRoot: string;
-  handlers: Readonly<Record<string, WebAppMethod>>;
-  readResource?: (
+
+export interface WebStartSuccessResponse {
+  readonly ok: true;
+  readonly url: string;
+}
+
+export interface WebStartErrorResponse {
+  readonly ok: false;
+  readonly error: {
+    readonly code: string;
+    readonly message: string;
+  };
+}
+
+export type WebStartResponse = WebStartSuccessResponse | WebStartErrorResponse;
+
+export interface CreateWebKernelAppOptions {
+  /** Explicit App Bundle CID for reading frontend assets via KernelClient.downloadFile. */
+  readonly appCid?: string;
+  /** Custom asset reader; when provided, appCid / --app-cid may be omitted. */
+  readonly readAsset?: WebAppAssetReader;
+  readonly frontendRoot: string;
+  readonly handlers: Readonly<Record<string, WebAppMethod>>;
+  readonly readResource?: (
     path: string,
-    options: { signal: AbortSignal },
+    options: { readonly signal: AbortSignal },
   ) => Promise<WebAppResource | null | undefined>;
-  openBrowser?: boolean;
-  onDiagnostic?: (message: string) => void;
-  signal?: AbortSignal;
-  renderFrontend?: (options: { signal: AbortSignal }) => Promise<string>;
+  readonly openBrowser?: boolean;
+  readonly onDiagnostic?: (message: string) => void;
+  readonly renderFrontend?: (options: {
+    readonly signal: AbortSignal;
+  }) => Promise<string>;
   /** Explicit service ownership for apps that also expose non-browser interfaces. */
-  closeOnLastDisconnect?: boolean;
+  readonly closeOnLastDisconnect?: boolean;
   /** Grace period in milliseconds before closing after the last session disconnects. */
-  disconnectGraceMs?: number;
-  handleSignals?: boolean;
-  /** Stop admission, flush accepted method replies, then close without cancellation. */
-  gracefulSignal?: AbortSignal;
-  /** Optional negotiated shutdown hook; returning `{ accepted: false, reason }` vetoes close. */
-  readonly onShutdownRequest?: ShutdownRequestHandler;
-  onListening?: (url: string) => void;
+  readonly disconnectGraceMs?: number;
+  /** Hard upper bound (ms, <= 3000) for force-closing HTTP sockets on stop. */
+  readonly shutdownTimeoutMs?: number;
+  readonly onListening?: (url: string) => void;
+}
+
+export type RunWebAppOptions = CreateWebKernelAppOptions;
+
+export function validateAppCid(cid: string): string {
+  const trimmed = cid.trim();
+  if (!trimmed || trimmed !== cid) {
+    throw new Error(`Invalid app CID: ${JSON.stringify(cid)}`);
+  }
+  try {
+    CID.parse(trimmed);
+  } catch {
+    throw new Error(`Invalid app CID: ${JSON.stringify(cid)}`);
+  }
+  return trimmed;
+}
+
+export function parseAppCidFromArgv(
+  argv: readonly string[],
+  explicitAppCid?: string,
+): {
+  readonly appCid: string | undefined;
+  readonly restArgv: readonly string[];
+} {
+  const normalizedExplicit =
+    explicitAppCid !== undefined ? validateAppCid(explicitAppCid) : undefined;
+  let argvAppCid: string | undefined;
+  const rest: string[] = [];
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]!;
+    if (token === "--app-cid") {
+      if (i + 1 >= argv.length) {
+        throw new Error("--app-cid requires a CID value");
+      }
+      const next = validateAppCid(argv[i + 1]!);
+      if (argvAppCid !== undefined) {
+        throw new Error("Duplicate --app-cid argument");
+      }
+      argvAppCid = next;
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("--app-cid=")) {
+      const value = token.slice("--app-cid=".length);
+      if (!value) {
+        throw new Error("--app-cid requires a CID value");
+      }
+      const next = validateAppCid(value);
+      if (argvAppCid !== undefined) {
+        throw new Error("Duplicate --app-cid argument");
+      }
+      argvAppCid = next;
+      continue;
+    }
+    rest.push(token);
+  }
+
+  if (
+    normalizedExplicit !== undefined &&
+    argvAppCid !== undefined &&
+    normalizedExplicit !== argvAppCid
+  ) {
+    throw new Error(
+      `Conflicting app CID: options.appCid (${normalizedExplicit}) !== --app-cid (${argvAppCid})`,
+    );
+  }
+
+  return {
+    appCid: normalizedExplicit ?? argvAppCid,
+    restArgv: rest,
+  };
 }
 
 const mime: Record<string, string> = {
@@ -257,15 +353,11 @@ function openBrowser(url: string, diagnostic: (message: string) => void) {
         : (["xdg-open", [url]] as const);
   const child = spawn(command, args, { stdio: "ignore", shell: false });
   child.once("error", (error) => {
-    diagnostic(
-      `Could not open browser: ${error.message}. Open ${url} manually.`,
-    );
+    diagnostic(`Could not open browser: ${error.message}`);
   });
   child.once("exit", (code, signal) => {
     if (signal || (code !== null && code !== 0))
-      diagnostic(
-        `Could not open browser (${signal ?? String(code)}). Open ${url} manually.`,
-      );
+      diagnostic(`Could not open browser (${signal ?? String(code)})`);
   });
   child.unref();
 }
@@ -277,85 +369,85 @@ interface Session {
   timer: ReturnType<typeof setTimeout>;
 }
 
-function isIpabAppContext(
-  context: WebAppContext | IpabAppContext,
-): context is IpabAppContext {
-  return typeof (context as Partial<IpabAppContext>).get === "function";
+interface WebHttpServerHandle {
+  readonly url: string;
+  close(): Promise<void>;
 }
 
-function supportsShutdownNegotiation(
-  context: WebAppContext | IpabAppContext,
-): context is IpabAppContext & IpabShutdownNegotiationExtension {
-  const capabilities = (context as { readonly capabilities?: unknown })
-    .capabilities;
-  if (
-    typeof capabilities !== "object" ||
-    capabilities === null ||
-    typeof (capabilities as { readonly has?: unknown }).has !== "function"
-  ) {
-    return false;
-  }
-  return hasShutdownNegotiation(context as IpabAppContext);
+function isWebReadableStream(
+  stream: WebAppAssetStream,
+): stream is ReadableStream<Uint8Array> {
+  return (
+    typeof (stream as Partial<ReadableStream<Uint8Array>>).getReader ===
+    "function"
+  );
 }
 
-function resolveWebAppContext(context?: WebAppContext | IpabAppContext): {
-  readonly context: WebAppContext;
-  readonly rawContext: WebAppContext | IpabAppContext;
+function validateWebAppOptions(options: CreateWebKernelAppOptions): {
+  readonly root: string;
+  readonly disconnectGraceMs: number;
+  readonly shutdownTimeoutMs: number;
 } {
-  const resolved: WebAppContext | IpabAppContext = context ?? getAppContext();
-  if (isIpabAppContext(resolved)) {
-    return {
-      rawContext: resolved,
-      context: {
-        appCid: resolved.appCid,
-        async readFile(rootCid, path, options) {
-          const node = await resolved.get(rootCid, path, options);
-          if (node.type !== "file") {
-            throw new Error(`Expected file at "${path}", got ${node.type}`);
-          }
-          return node.content;
-        },
-      },
-    };
-  }
-  return { rawContext: resolved, context: resolved };
-}
-
-export async function runWebApp(options: RunWebAppOptions): Promise<void> {
-  const { context, rawContext } = resolveWebAppContext(options.context);
   const root = safePath(options.frontendRoot);
   for (const method of Object.keys(options.handlers)) {
     name(method);
     if (!options.handlers[method]?.[methodBrand])
       throw new Error("Handlers must use defineWebAppMethod with both parsers");
   }
-  const diagnostic = options.onDiagnostic ?? console.error;
+  const disconnectGraceMs = options.disconnectGraceMs ?? 3000;
+  if (
+    !Number.isFinite(disconnectGraceMs) ||
+    !Number.isInteger(disconnectGraceMs) ||
+    disconnectGraceMs < 0
+  ) {
+    throw new Error("disconnectGraceMs must be a non-negative integer");
+  }
+  const shutdownTimeoutMs =
+    options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  if (
+    !Number.isFinite(shutdownTimeoutMs) ||
+    !Number.isInteger(shutdownTimeoutMs) ||
+    shutdownTimeoutMs <= 0 ||
+    shutdownTimeoutMs > MAX_SHUTDOWN_TIMEOUT_MS
+  ) {
+    throw new Error(
+      `shutdownTimeoutMs must be an integer between 1 and ${MAX_SHUTDOWN_TIMEOUT_MS}`,
+    );
+  }
+  return { root, disconnectGraceMs, shutdownTimeoutMs };
+}
+
+async function startWebHttpServer(
+  options: CreateWebKernelAppOptions,
+  validated: {
+    readonly root: string;
+    readonly disconnectGraceMs: number;
+    readonly shutdownTimeoutMs: number;
+  },
+  readAsset: WebAppAssetReader,
+  onSelfClosed?: () => void,
+): Promise<WebHttpServerHandle> {
+  const { root, disconnectGraceMs, shutdownTimeoutMs } = validated;
+  const diagnostic = options.onDiagnostic ?? (() => {});
   const report = (message: string) => {
     try {
       diagnostic(message);
-    } catch (error) {
-      stop(error instanceof Error ? error : new Error("Diagnostic failed"));
+    } catch {
+      // Never leak diagnostic failures into HTTP responses or crash shutdown.
     }
   };
   const secret = randomBytes(24).toString("hex");
   const sessions = new Map<string, Session>();
   const assets = new Set<AbortController>();
+  const sockets = new Set<Socket>();
   const cancellations = new Set<Promise<void>>();
   const cleanupErrors: Error[] = [];
   let origin = "";
   let host = "";
   let closing = false;
-  let draining = false;
-  let drainPromise: Promise<void> | undefined;
-  let unregisterShutdown: (() => void) | undefined;
-  const replies = new Set<Promise<void>>();
+  let closePromise: Promise<void> | undefined;
   let reconnect: ReturnType<typeof setTimeout> | undefined;
-  let resolveClosed!: () => void;
-  let rejectClosed!: (error: Error) => void;
-  const closed = new Promise<void>((resolve, reject) => {
-    resolveClosed = resolve;
-    rejectClosed = reject;
-  });
+
   const reply = (
     response: ServerResponse,
     value: unknown,
@@ -366,47 +458,83 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
     response.writeHead(status, { "Content-Type": "application/json" });
     response.end(serialized);
   };
+
+  const writeChunk = async (
+    response: ServerResponse,
+    chunk: Uint8Array,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    if (!response.write(chunk)) {
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          response.removeListener("drain", finish);
+          signal.removeEventListener("abort", finish);
+          resolve();
+        };
+        response.once("drain", finish);
+        signal.addEventListener("abort", finish, { once: true });
+      });
+    }
+  };
+
   const pipeStream = async (
-    stream: ReadableStream<Uint8Array>,
+    stream: WebAppAssetStream,
     response: ServerResponse,
     controller: AbortController,
   ) => {
-    const reader = stream.getReader();
+    if (isWebReadableStream(stream)) {
+      const reader = stream.getReader();
+      const cancel = () => {
+        const cancellation = reader.cancel().catch((error: unknown) => {
+          cleanupErrors.push(
+            error instanceof Error ? error : new Error("Asset cleanup failed"),
+          );
+        });
+        cancellations.add(cancellation);
+        void cancellation.finally(() => cancellations.delete(cancellation));
+      };
+      controller.signal.addEventListener("abort", cancel, { once: true });
+      if (controller.signal.aborted) cancel();
+      try {
+        while (!controller.signal.aborted) {
+          const next = await reader.read();
+          if (next.done) break;
+          await writeChunk(response, next.value, controller.signal);
+        }
+      } finally {
+        controller.signal.removeEventListener("abort", cancel);
+        reader.releaseLock();
+      }
+      response.end();
+      return;
+    }
+
     const cancel = () => {
-      const cancellation = reader.cancel().catch((error: unknown) => {
-        cleanupErrors.push(
-          error instanceof Error ? error : new Error("Asset cleanup failed"),
-        );
-      });
-      cancellations.add(cancellation);
-      void cancellation.finally(() => cancellations.delete(cancellation));
+      stream.destroy();
     };
     controller.signal.addEventListener("abort", cancel, { once: true });
     if (controller.signal.aborted) cancel();
     try {
-      while (!controller.signal.aborted) {
-        const next = await reader.read();
-        if (next.done) break;
-        if (!response.write(next.value))
-          await new Promise<void>((resolve) => {
-            const finish = () => {
-              response.removeListener("drain", finish);
-              controller.signal.removeEventListener("abort", finish);
-              resolve();
-            };
-            response.once("drain", finish);
-            controller.signal.addEventListener("abort", finish, {
-              once: true,
-            });
-          });
+      for await (const rawChunk of stream) {
+        if (controller.signal.aborted) break;
+        const chunk =
+          rawChunk instanceof Uint8Array
+            ? rawChunk
+            : typeof rawChunk === "string"
+              ? UTF8_ENCODER.encode(rawChunk)
+              : new Uint8Array(rawChunk as ArrayBufferLike);
+        await writeChunk(response, chunk, controller.signal);
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        throw error;
       }
     } finally {
       controller.signal.removeEventListener("abort", cancel);
-      reader.releaseLock();
     }
     response.end();
   };
-  const disconnectGraceMs = options.disconnectGraceMs ?? 3000;
+
   const drop = (id: string) => {
     const session = sessions.get(id);
     if (!session) return;
@@ -418,25 +546,21 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
       !closing &&
       sessions.size === 0 &&
       options.closeOnLastDisconnect !== false
-    )
+    ) {
       reconnect = setTimeout(() => {
-        stop();
+        void closeServer().catch(() => {});
       }, disconnectGraceMs);
+    }
   };
+
   const touch = (id: string, session: Session) => {
     clearTimeout(session.timer);
     session.timer = setTimeout(() => {
       drop(id);
     }, 30_000);
   };
+
   const server = createServer((request, response) => {
-    if (request.url === "/call" && !draining) {
-      const done = new Promise<void>((resolve) =>
-        response.once("close", resolve),
-      );
-      replies.add(done);
-      void done.then(() => replies.delete(done));
-    }
     void serve(request, response).catch(() => {
       if (response.headersSent) response.destroy();
       else
@@ -447,54 +571,59 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
         );
     });
   });
-  function stop(error?: Error) {
-    if (closing) return;
+
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => {
+      sockets.delete(socket);
+    });
+  });
+
+  function closeServer(): Promise<void> {
+    if (closePromise) return closePromise;
     closing = true;
     clearTimeout(reconnect);
-    process.removeListener("SIGINT", interrupted);
-    process.removeListener("SIGTERM", interrupted);
-    options.signal?.removeEventListener("abort", interrupted);
-    options.gracefulSignal?.removeEventListener("abort", onGracefulAbort);
-    unregisterShutdown?.();
-    unregisterShutdown = undefined;
-    for (const id of sessions.keys()) drop(id);
+    for (const id of [...sessions.keys()]) drop(id);
     for (const controller of assets) controller.abort();
-    server.close((failure) => {
-      void Promise.all(cancellations).then(() => {
+
+    closePromise = new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (failure?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hardTimer);
+        onSelfClosed?.();
         if (failure) cleanupErrors.push(failure);
-        if (cleanupErrors.length)
-          rejectClosed(
-            new AggregateError(
-              [...(error ? [error] : []), ...cleanupErrors],
-              "Web App cleanup failed",
-            ),
-          );
-        else if (error) rejectClosed(error);
-        else resolveClosed();
+        if (cleanupErrors.length) {
+          reject(new AggregateError(cleanupErrors, "Web App cleanup failed"));
+        } else {
+          resolve();
+        }
+      };
+
+      const hardTimer = setTimeout(() => {
+        for (const socket of sockets) {
+          socket.destroy();
+        }
+        finish();
+      }, shutdownTimeoutMs);
+      hardTimer.unref();
+
+      server.close((failure) => {
+        void Promise.allSettled(cancellations).then(() => {
+          finish(failure);
+        });
       });
+      server.closeAllConnections();
     });
-    server.closeAllConnections();
+
+    return closePromise;
   }
-  function drain(): Promise<void> {
-    if (drainPromise) return drainPromise;
-    if (closing) return closed;
-    draining = true;
-    drainPromise = Promise.all(replies).then(() => {
-      stop();
-      return closed;
-    });
-    return drainPromise;
-  }
-  function onGracefulAbort() {
-    void drain().catch(() => {});
-  }
-  function interrupted() {
-    stop(new DOMException("Web App cancelled", "AbortError"));
-  }
+
   async function serve(request: IncomingMessage, response: ServerResponse) {
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Referrer-Policy", "no-referrer");
-    if (request.headers.host !== host || closing || draining) {
+    if (request.headers.host !== host || closing) {
       reply(response, {}, 403);
       return;
     }
@@ -555,11 +684,9 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
           }
           return;
         }
-        const stream = await context.readFile(
-          context.appCid,
-          `${root}/${relative}`,
-          { signal: controller.signal },
-        );
+        const stream = await readAsset(`${root}/${relative}`, {
+          signal: controller.signal,
+        });
         response.setHeader("Content-Type", type);
         response.setHeader(
           "Cache-Control",
@@ -790,6 +917,7 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
       }
     } else reply(response, {}, 404);
   }
+
   server.requestTimeout = 30_000;
   server.headersTimeout = 10_000;
   await new Promise<void>((resolve, reject) => {
@@ -797,61 +925,237 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
     server.listen(0, "127.0.0.1", resolve);
   });
   const address = server.address();
-  if (!address || typeof address === "string")
+  if (!address || typeof address === "string") {
+    server.close();
     throw new Error("Missing server address");
+  }
   host = `127.0.0.1:${address.port}`;
   origin = `http://${host}`;
-  if (options.handleSignals !== false) {
-    process.on("SIGINT", interrupted);
-    process.on("SIGTERM", interrupted);
+
+  return {
+    url: `${origin}/`,
+    close: closeServer,
+  };
+}
+
+function encodeControlResponse(response: WebStartResponse): Payload {
+  return encodePayloadBytes(UTF8_ENCODER.encode(JSON.stringify(response)));
+}
+
+function decodeControlRequest(payload: Payload): unknown {
+  const bytes = decodePayloadBytes(payload);
+  const text = UTF8_DECODER.decode(bytes);
+  return JSON.parse(text) as unknown;
+}
+
+type WebKernelState = "idle" | "starting" | "running" | "closing" | "closed";
+
+export function createWebKernelApp(
+  options: CreateWebKernelAppOptions,
+): KernelApp {
+  const validated = validateWebAppOptions(options);
+  if (options.appCid !== undefined) {
+    validateAppCid(options.appCid);
   }
-  options.signal?.addEventListener("abort", interrupted, { once: true });
-  options.gracefulSignal?.addEventListener("abort", onGracefulAbort, {
-    once: true,
-  });
-  if (supportsShutdownNegotiation(rawContext)) {
-    unregisterShutdown = registerShutdownHandler(
-      rawContext,
-      async (request) => {
-        const customDecision = options.onShutdownRequest
-          ? await options.onShutdownRequest(request)
-          : undefined;
-        if (customDecision && !customDecision.accepted) {
-          return customDecision;
+
+  let state: WebKernelState = "idle";
+  const getState = (): WebKernelState => state;
+  let handle: WebHttpServerHandle | undefined;
+  let startPromise: Promise<WebHttpServerHandle> | undefined;
+
+  async function ensureStarted(
+    ctx: KernelAppContext,
+  ): Promise<WebStartResponse> {
+    if (state === "closing" || state === "closed") {
+      return {
+        ok: false,
+        error: {
+          code: "CLOSING",
+          message: "Web app is closing or closed",
+        },
+      };
+    }
+    if (state === "running" && handle) {
+      return { ok: true, url: handle.url };
+    }
+    if (state === "starting" && startPromise) {
+      try {
+        const started = await startPromise;
+        if (getState() !== "running") {
+          return {
+            ok: false,
+            error: {
+              code: "CLOSING",
+              message: "Web app is closing or closed",
+            },
+          };
         }
-        const customFinalize = customDecision?.finalize;
-        const isAborted = () => request.signal.aborted;
+        return { ok: true, url: started.url };
+      } catch (error) {
         return {
-          accepted: true,
-          ...(customDecision?.reason !== undefined
-            ? { reason: customDecision.reason }
-            : {}),
-          code: customDecision?.code ?? "CLEAN_CLOSE",
-          finalize: async () => {
-            if (isAborted()) return;
-            await customFinalize?.();
-            if (isAborted()) return;
-            await drain();
+          ok: false,
+          error: {
+            code: "START_FAILED",
+            message:
+              error instanceof Error ? error.message : "Failed to start server",
           },
         };
-      },
-    );
-  }
-  if (options.gracefulSignal?.aborted) onGracefulAbort();
-  if (options.signal?.aborted) interrupted();
-  else {
+      }
+    }
+
+    let parsed: ReturnType<typeof parseAppCidFromArgv>;
     try {
-      report(`Web App URL: ${origin}/ (waiting for frontend connection)`);
-      if (server.listening) options.onListening?.(`${origin}/`);
-      if (
-        options.openBrowser !== false &&
-        !process.argv.slice(2).includes("--no-open") &&
-        server.listening
-      )
-        openBrowser(`${origin}/`, report);
+      parsed = parseAppCidFromArgv(ctx.argv, options.appCid);
     } catch (error) {
-      stop(error instanceof Error ? error : new Error("Diagnostic failed"));
+      return {
+        ok: false,
+        error: {
+          code: "START_FAILED",
+          message: error instanceof Error ? error.message : "Invalid --app-cid",
+        },
+      };
+    }
+
+    let reader: WebAppAssetReader;
+    if (options.readAsset) {
+      reader = options.readAsset;
+    } else if (parsed.appCid) {
+      const appCid = parsed.appCid;
+      reader = async (assetPath, { signal }) => {
+        const download = await ctx.client.downloadFile({
+          target: {
+            root: appCid,
+            path: assetPath.startsWith("/") ? assetPath : `/${assetPath}`,
+          },
+          signal,
+        });
+        return download.stream;
+      };
+    } else {
+      return {
+        ok: false,
+        error: {
+          code: "START_FAILED",
+          message:
+            "Missing app CID: provide options.appCid, --app-cid <cid>, or options.readAsset",
+        },
+      };
+    }
+
+    state = "starting";
+    const launching = startWebHttpServer(options, validated, reader, () => {
+      if (state === "running") {
+        handle = undefined;
+        state = "idle";
+      }
+    });
+    startPromise = launching;
+    try {
+      const started = await launching;
+      if (getState() !== "starting") {
+        await started.close().catch(() => {});
+        return {
+          ok: false,
+          error: {
+            code: "CLOSING",
+            message: "Web app is closing or closed",
+          },
+        };
+      }
+      handle = started;
+      state = "running";
+      options.onListening?.(started.url);
+      if (
+        options.openBrowser === true &&
+        !parsed.restArgv.includes("--no-open")
+      ) {
+        openBrowser(started.url, options.onDiagnostic ?? (() => {}));
+      }
+      return { ok: true, url: started.url };
+    } catch (error) {
+      if (state === "starting") {
+        state = "idle";
+      }
+      return {
+        ok: false,
+        error: {
+          code: "START_FAILED",
+          message:
+            error instanceof Error ? error.message : "Failed to start server",
+        },
+      };
+    } finally {
+      if (startPromise === launching) {
+        startPromise = undefined;
+      }
     }
   }
-  return closed;
+
+  return {
+    async request(ctx: KernelAppContext, payload: Payload): Promise<Payload> {
+      let decoded: unknown;
+      try {
+        decoded = decodeControlRequest(payload);
+      } catch (error) {
+        return encodeControlResponse({
+          ok: false,
+          error: {
+            code: "BAD_REQUEST",
+            message:
+              error instanceof Error ? error.message : "Invalid JSON payload",
+          },
+        });
+      }
+      if (
+        typeof decoded !== "object" ||
+        decoded === null ||
+        Array.isArray(decoded)
+      ) {
+        return encodeControlResponse({
+          ok: false,
+          error: {
+            code: "BAD_REQUEST",
+            message: "Control request must be a JSON object",
+          },
+        });
+      }
+      const op = (decoded as { readonly op?: unknown }).op;
+      if (op !== "web.start") {
+        return encodeControlResponse({
+          ok: false,
+          error: {
+            code: "UNSUPPORTED_OP",
+            message: `Unsupported control operation: ${String(op)}`,
+          },
+        });
+      }
+      const response = await ensureStarted(ctx);
+      return encodeControlResponse(response);
+    },
+
+    async stop(): Promise<void> {
+      if (state === "closed") return;
+      state = "closing";
+      const inFlight = startPromise;
+      const currentHandle = handle;
+      handle = undefined;
+      try {
+        if (inFlight) {
+          const started = await inFlight.catch(() => undefined);
+          if (started) {
+            await started.close();
+          }
+        }
+        if (currentHandle) {
+          await currentHandle.close();
+        }
+      } finally {
+        state = "closed";
+      }
+    },
+  };
+}
+
+export async function runWebApp(options: RunWebAppOptions): Promise<void> {
+  await runKernelApp(createWebKernelApp(options));
 }

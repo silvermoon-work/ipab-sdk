@@ -1,12 +1,11 @@
-export type {
-  ShutdownDecision,
-  ShutdownRequest,
-  ShutdownRequestHandler,
-} from "@ipab/app-sdk";
 export {
   createAppAssetReader,
   normalizeAssetPath,
   normalizeAssetRoot,
+  parseAppCidFromArgv,
+  readBoundedStream,
+  validateAppCid,
+  type ParsedAppCidArgv,
 } from "./assets.js";
 export {
   createEmbeddedSessionHostBridge,
@@ -104,17 +103,19 @@ export {
   defineMcpApp,
   hasMcpAppsUiCapability,
   normalizeCsp,
-  startMcpApp,
 } from "./server.js";
-export { createIpabChannelTransport } from "./transport.js";
+export { createMcpKernelApp, startMcpApp } from "./transport.js";
 export {
   DEFAULT_MCP_APP_ASSET_ROOT,
-  IPAB_MCP_CHANNEL_NAME,
+  DEFAULT_MCP_REQUEST_TIMEOUT_MS,
+  DEFAULT_MCP_SHUTDOWN_TIMEOUT_MS,
   MAX_MCP_APP_ASSET_BYTES,
+  MAX_MCP_CONCURRENT_REQUESTS,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
   MCP_APPS_PROTOCOL_VERSION,
   type CreateMcpAppServerOptions,
+  type CreateMcpKernelAppOptions,
   type McpAppCsp,
   type McpAppDefinition,
   type McpAppPermissions,
@@ -125,8 +126,9 @@ export {
   type McpAppViewDefinition,
   type McpAppViewRenderContext,
   type McpAppVisibility,
+  type McpKernelServerFactoryContext,
+  type McpServerFactory,
   type NormalizedMcpAppCsp,
   type ReadAppAsset,
-  type RunningMcpApp,
   type StartMcpAppOptions,
 } from "./types.js";

@@ -20,11 +20,11 @@ published on npm and consumed via the `catalog:` protocol in
 has two runtime dependencies via `catalog:`: `@ipab/app-protocol` (`0.3.0-rc.0`)
 and `@ipab/kernel-client` (`0.3.0`), and the graph is acyclic. Upper-layer SDKs
 (`@ipab/mcp-apps-sdk`, `@ipab/open-sdk`, `@ipab/viewer-sdk`,
-`@ipab/web-app-sdk`) pin published `@ipab/app-sdk@0.1.0` until their respective
-migrations; Open and Viewer depend on MCP Apps via `workspace:*` (Viewer does
-not depend on Open). Development consumption of registry kernel/CLI/bundle tools
-is not a package cycle. Do not introduce cross-repository relative, `file:`, or
-`link:` dependencies.
+`@ipab/web-app-sdk`) depend on `@ipab/app-sdk` (`0.2.0-rc.0`, Kernel ABI 1.0.0)
+via `workspace:*`; Open and Viewer depend on MCP Apps via `workspace:*` (Viewer
+does not depend on Open). Development consumption of registry kernel/CLI/bundle
+tools is not a package cycle. Do not introduce cross-repository relative,
+`file:`, or `link:` dependencies.
 
 Preserve canonical protocol and kernel-client re-exports, ABI, and wire/error
 behavior in `@ipab/app-sdk`; never copy or duplicate `AppProtocolError`,

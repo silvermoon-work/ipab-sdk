@@ -3,6 +3,7 @@ export {
   createCardPreviewPatch,
   pathsConflict,
   validateCardPreviewPath,
+  type CardPreviewFilePatch,
   type CardPreviewPatchInput,
 } from "./preview.js";
 export * from "./shared-types.js";

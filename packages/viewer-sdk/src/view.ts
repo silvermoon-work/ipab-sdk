@@ -18,14 +18,10 @@ import type {
   ViewerBundleInfo,
   ViewerCitationDirectiveItem,
   ViewerCitationsDirective,
-  ViewerPendingDraft,
-  ViewerSaveResult,
   ViewerSelectionRegion,
   ViewerSessionMeta,
-  ViewerSessionOutcome,
   ViewerSessionState,
   ViewerSessionStatus,
-  ViewerTargetInfo,
 } from "./shared-types.js";
 
 export type {
@@ -61,14 +57,10 @@ export type {
   ViewerBundleInfo,
   ViewerCitationDirectiveItem,
   ViewerCitationsDirective,
-  ViewerPendingDraft,
-  ViewerSaveResult,
   ViewerSelectionRegion,
   ViewerSessionMeta,
-  ViewerSessionOutcome,
   ViewerSessionState,
   ViewerSessionStatus,
-  ViewerTargetInfo,
 };
 
 export {
@@ -171,12 +163,7 @@ export interface ViewerSessionUpdatedNotificationParams {
   readonly eventSeq: number;
   readonly status: string;
   readonly revision: number | null;
-  readonly targetBaseCid: string | null;
-  readonly confirmedCid?: string | null;
-  readonly dirty?: boolean;
-  readonly pendingDraft?: ViewerPendingDraft | null;
-  readonly saved?: boolean;
-  readonly outputCid?: string | null;
+  readonly bundleCid?: string | null;
   readonly error?: string | null;
 }
 
@@ -187,10 +174,6 @@ export interface SubscribeViewerSessionUpdatesOptions<
   readonly stateToolArgs?: Record<string, unknown>;
   readonly fetchState?: () => Promise<State>;
   readonly initialRevision?: number | null;
-  readonly initialTargetBaseCid?: string | null;
-  readonly initialConfirmedCid?: string | null;
-  readonly initialDirty?: boolean | null;
-  readonly initialPendingDraftCid?: string | null;
   readonly initialBundleCid?: string | null;
   readonly initialCitationsSeq?: number | null;
   readonly initialViewStateSeq?: number | null;
@@ -211,10 +194,6 @@ export interface SubscribeViewerSessionUpdatesOptions<
 export interface ViewerSessionUpdateSubscription {
   syncState(known: {
     readonly revision?: number | null;
-    readonly targetBaseCid?: string | null;
-    readonly confirmedCid?: string | null;
-    readonly dirty?: boolean | null;
-    readonly pendingDraftCid?: string | null;
     readonly bundleCid?: string | null;
     readonly citationsSeq?: number | null;
     readonly viewStateSeq?: number | null;
@@ -303,21 +282,6 @@ function cloneQueryArguments(value: unknown): Record<string, unknown> {
   return cloneJsonValue(value);
 }
 
-function parsePendingDraft(
-  raw: unknown,
-): ViewerPendingDraft | null | undefined {
-  if (raw === null) return null;
-  if (!isRecord(raw) || typeof raw["draftCid"] !== "string") {
-    return undefined;
-  }
-  return {
-    baseCid: typeof raw["baseCid"] === "string" ? raw["baseCid"] : "",
-    draftCid: raw["draftCid"],
-    remoteCid: typeof raw["remoteCid"] === "string" ? raw["remoteCid"] : "",
-    updatedAt: typeof raw["updatedAt"] === "string" ? raw["updatedAt"] : "",
-  };
-}
-
 function optionalStringOrNull(value: unknown): string | null | undefined {
   return typeof value === "string" || value === null ? value : undefined;
 }
@@ -344,11 +308,7 @@ function parseSessionUpdatedParams(
     typeof rawRevision === "number" && Number.isFinite(rawRevision)
       ? rawRevision
       : null;
-  const targetBaseCid =
-    typeof raw["targetBaseCid"] === "string" ? raw["targetBaseCid"] : null;
-  const pendingDraft = parsePendingDraft(raw["pendingDraft"]);
-  const confirmedCid = optionalStringOrNull(raw["confirmedCid"]);
-  const outputCid = optionalStringOrNull(raw["outputCid"]);
+  const bundleCid = optionalStringOrNull(raw["bundleCid"]);
   const error = optionalStringOrNull(raw["error"]);
 
   return {
@@ -356,22 +316,13 @@ function parseSessionUpdatedParams(
     eventSeq,
     status,
     revision,
-    targetBaseCid,
-    ...(confirmedCid !== undefined ? { confirmedCid } : {}),
-    ...(typeof raw["dirty"] === "boolean" ? { dirty: raw["dirty"] } : {}),
-    ...(pendingDraft !== undefined ? { pendingDraft } : {}),
-    ...(typeof raw["saved"] === "boolean" ? { saved: raw["saved"] } : {}),
-    ...(outputCid !== undefined ? { outputCid } : {}),
+    ...(bundleCid !== undefined ? { bundleCid } : {}),
     ...(error !== undefined ? { error } : {}),
   };
 }
 
 function extractStateMeta(state: unknown): {
   readonly revision?: number;
-  readonly targetBaseCid?: string | null;
-  readonly confirmedCid?: string | null;
-  readonly dirty?: boolean;
-  readonly pendingDraftCid?: string | null;
   readonly bundleCid?: string | null;
   readonly citationsSeq?: number | null;
   readonly viewStateSeq?: number | null;
@@ -386,28 +337,13 @@ function extractStateMeta(state: unknown): {
     Number.isFinite(container["revision"])
       ? container["revision"]
       : undefined;
-  const target = container["target"];
-  const targetBaseCid =
-    target === null
-      ? null
-      : isRecord(target) && typeof target["baseCid"] === "string"
-        ? target["baseCid"]
-        : undefined;
-  const confirmedCid = optionalStringOrNull(container["confirmedCid"]);
-  const dirty =
-    typeof container["dirty"] === "boolean" ? container["dirty"] : undefined;
-  const pendingDraft = container["pendingDraft"];
-  const pendingDraftCid =
-    pendingDraft === null
-      ? null
-      : isRecord(pendingDraft) && typeof pendingDraft["draftCid"] === "string"
-        ? pendingDraft["draftCid"]
-        : undefined;
   const bundle = container["bundle"];
   const bundleCid =
-    isRecord(bundle) && typeof bundle["cid"] === "string"
-      ? bundle["cid"]
-      : undefined;
+    typeof container["bundleCid"] === "string"
+      ? container["bundleCid"]
+      : isRecord(bundle) && typeof bundle["cid"] === "string"
+        ? bundle["cid"]
+        : undefined;
   const citations = container["citations"];
   const citationsSeq =
     citations === null
@@ -424,10 +360,6 @@ function extractStateMeta(state: unknown): {
       : undefined;
   return {
     ...(revision !== undefined ? { revision } : {}),
-    ...(targetBaseCid !== undefined ? { targetBaseCid } : {}),
-    ...(confirmedCid !== undefined ? { confirmedCid } : {}),
-    ...(dirty !== undefined ? { dirty } : {}),
-    ...(pendingDraftCid !== undefined ? { pendingDraftCid } : {}),
     ...(bundleCid !== undefined ? { bundleCid } : {}),
     ...(citationsSeq !== undefined ? { citationsSeq } : {}),
     ...(viewStateSeq !== undefined ? { viewStateSeq } : {}),
@@ -491,11 +423,6 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
   const fallbackPollIntervalMs = options.fallbackPollIntervalMs ?? 0;
 
   let knownRevision: number | null = options.initialRevision ?? null;
-  let knownTargetBaseCid: string | null = options.initialTargetBaseCid ?? null;
-  let knownConfirmedCid: string | null = options.initialConfirmedCid ?? null;
-  let knownDirty: boolean | null = options.initialDirty ?? null;
-  let knownPendingDraftCid: string | null =
-    options.initialPendingDraftCid ?? null;
   let knownBundleCid: string | null = options.initialBundleCid ?? null;
   let knownCitationsSeq: number | null = options.initialCitationsSeq ?? null;
   let knownViewStateSeq: number | null = options.initialViewStateSeq ?? null;
@@ -547,26 +474,12 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
     if (unsubscribed || ended) return;
     const meta = extractStateMeta(state);
     const nextRevision = meta.revision ?? event?.revision ?? knownRevision;
-    const nextTargetBaseCid =
-      meta.targetBaseCid !== undefined
-        ? meta.targetBaseCid
-        : event !== null
-          ? event.targetBaseCid
-          : knownTargetBaseCid;
-    const nextConfirmedCid =
-      meta.confirmedCid !== undefined
-        ? meta.confirmedCid
-        : event?.confirmedCid !== undefined
-          ? event.confirmedCid
-          : knownConfirmedCid;
-    const nextDirty = meta.dirty ?? event?.dirty ?? knownDirty;
-    const nextPendingDraftCid =
-      meta.pendingDraftCid !== undefined
-        ? meta.pendingDraftCid
-        : event?.pendingDraft !== undefined
-          ? (event.pendingDraft?.draftCid ?? null)
-          : knownPendingDraftCid;
-    const nextBundleCid = meta.bundleCid ?? knownBundleCid;
+    const nextBundleCid =
+      meta.bundleCid !== undefined
+        ? meta.bundleCid
+        : event?.bundleCid !== undefined
+          ? event.bundleCid
+          : knownBundleCid;
     const nextCitationsSeq =
       meta.citationsSeq !== undefined ? meta.citationsSeq : knownCitationsSeq;
     const nextViewStateSeq =
@@ -574,10 +487,6 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
 
     const changed =
       nextRevision !== knownRevision ||
-      nextTargetBaseCid !== knownTargetBaseCid ||
-      nextConfirmedCid !== knownConfirmedCid ||
-      nextDirty !== knownDirty ||
-      nextPendingDraftCid !== knownPendingDraftCid ||
       nextBundleCid !== knownBundleCid ||
       nextCitationsSeq !== knownCitationsSeq ||
       nextViewStateSeq !== knownViewStateSeq;
@@ -586,10 +495,6 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
       knownEventSeq = event.eventSeq;
     }
     knownRevision = nextRevision;
-    knownTargetBaseCid = nextTargetBaseCid;
-    knownConfirmedCid = nextConfirmedCid;
-    knownDirty = nextDirty;
-    knownPendingDraftCid = nextPendingDraftCid;
     knownBundleCid = nextBundleCid;
     knownCitationsSeq = nextCitationsSeq;
     knownViewStateSeq = nextViewStateSeq;
@@ -696,18 +601,6 @@ export function subscribeViewerSessionUpdates<State = McpAppToolCallResult>(
     syncState(known) {
       if (known.revision !== undefined) {
         knownRevision = known.revision;
-      }
-      if (known.targetBaseCid !== undefined) {
-        knownTargetBaseCid = known.targetBaseCid;
-      }
-      if (known.confirmedCid !== undefined) {
-        knownConfirmedCid = known.confirmedCid;
-      }
-      if (known.dirty !== undefined) {
-        knownDirty = known.dirty;
-      }
-      if (known.pendingDraftCid !== undefined) {
-        knownPendingDraftCid = known.pendingDraftCid;
       }
       if (known.bundleCid !== undefined) {
         knownBundleCid = known.bundleCid;
@@ -846,11 +739,7 @@ export async function bootViewer<Model, Container = ViewerViewContainer>(
     currentState = next;
     subscription?.syncState({
       revision: next.meta.revision,
-      targetBaseCid: next.meta.target?.baseCid ?? null,
-      confirmedCid: next.meta.confirmedCid,
-      dirty: next.meta.dirty,
-      pendingDraftCid: next.meta.pendingDraft?.draftCid ?? null,
-      bundleCid: next.meta.bundle.cid,
+      bundleCid: next.meta.bundleCid,
       citationsSeq: next.meta.citations?.seq ?? null,
       viewStateSeq: next.meta.viewStateSeq ?? null,
     });
@@ -873,11 +762,7 @@ export async function bootViewer<Model, Container = ViewerViewContainer>(
     client,
     {
       initialRevision: initialState.meta.revision,
-      initialTargetBaseCid: initialState.meta.target?.baseCid ?? null,
-      initialConfirmedCid: initialState.meta.confirmedCid,
-      initialDirty: initialState.meta.dirty,
-      initialPendingDraftCid: initialState.meta.pendingDraft?.draftCid ?? null,
-      initialBundleCid: initialState.meta.bundle.cid,
+      initialBundleCid: initialState.meta.bundleCid,
       initialCitationsSeq: initialState.meta.citations?.seq ?? null,
       initialViewStateSeq: initialState.meta.viewStateSeq ?? null,
       ...(options.window ? { window: options.window } : {}),
@@ -891,17 +776,13 @@ export async function bootViewer<Model, Container = ViewerViewContainer>(
       onRemoteUpdate(next) {
         setState(next);
       },
-      onSessionEnded(event) {
+      onSessionEnded() {
         if (stopped) return;
-        const nextStatus: ViewerSessionStatus =
-          event.status === "aborted" || event.status === "crashed"
-            ? "aborted"
-            : "closed";
         setState({
           model: currentState.model,
           meta: {
             ...currentState.meta,
-            status: nextStatus,
+            status: "closed",
           },
         });
       },
@@ -978,11 +859,8 @@ export async function bootViewer<Model, Container = ViewerViewContainer>(
       });
     },
     async close() {
-      return enqueue(async () => {
-        const result = await client.callTool("close", {});
-        if (result.isError) {
-          throw new Error(extractToolErrorMessage(result, "Close failed"));
-        }
+      return enqueue(() => {
+        if (stopped) return Promise.resolve();
         setState({
           model: currentState.model,
           meta: {
@@ -990,6 +868,9 @@ export async function bootViewer<Model, Container = ViewerViewContainer>(
             status: "closed",
           },
         });
+        stopUpdates();
+        client.close();
+        return Promise.resolve();
       });
     },
   };

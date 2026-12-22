@@ -1,21 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import type { BundleType } from "@ipab/bundle/data";
-import {
-  defineViewer,
-  isViewerSavePatch,
-  type ViewerCodec,
-} from "../src/declarations.js";
+import { defineViewer, type ViewerCodec } from "../src/declarations.js";
 import {
   createCardPreviewPatch,
   pathsConflict,
   validateCardPreviewPath,
 } from "../src/preview.js";
-import {
-  cloneToolArguments,
-  cloneToolResult,
-  operatorEnvelope,
-} from "../src/tool-data.js";
+import { cloneToolArguments, cloneToolResult } from "../src/tool-data.js";
 
 // Minimal valid 1x1 PNG header + bytes for detectSafeThumbnailMime
 const VALID_PNG = new Uint8Array([
@@ -194,7 +186,7 @@ describe("tool-data edge cases", { tags: ["unit"] }, () => {
     );
   });
 
-  it("validates CallToolResult and operatorEnvelope strictly", () => {
+  it("validates CallToolResult strictly", () => {
     expect(() => cloneToolResult("bad")).toThrow(/plain JSON object/);
     expect(() => cloneToolResult({})).toThrow(/explicit content array/);
     expect(() =>
@@ -206,23 +198,11 @@ describe("tool-data edge cases", { tags: ["unit"] }, () => {
         _meta: { "io.ipab/session-view": true },
       }),
     ).toThrow(/reserved session routing metadata/);
-
-    const badEnv = {};
-    Object.defineProperty(badEnv, "model", { enumerable: true, get: () => 1 });
-    expect(() => operatorEnvelope(badEnv)).toThrow(/data properties/);
-    expect(() => operatorEnvelope({})).toThrow(/data properties/);
   });
 });
 
 describe("declarations edge cases", { tags: ["unit"] }, () => {
-  it("validates isViewerSavePatch edge cases", () => {
-    expect(isViewerSavePatch(null)).toBe(false);
-    expect(isViewerSavePatch({ files: null })).toBe(false);
-    expect(isViewerSavePatch({ files: {}, previewPath: 123 })).toBe(false);
-    expect(isViewerSavePatch({ files: {}, previewPath: undefined })).toBe(true);
-  });
-
-  it("validates views, queries, operators, and codecs in defineViewer", () => {
+  it("validates views, queries, and codecs in defineViewer", () => {
     expect(() =>
       defineViewer({
         name: "v",
@@ -369,22 +349,6 @@ describe("declarations edge cases", { tags: ["unit"] }, () => {
         },
       }),
     ).toThrow(/query name must not be empty/);
-
-    expect(() =>
-      defineViewer({
-        name: "v",
-        version: "1.0.0",
-        model: SimpleModel,
-        codecs: [dummyCodec],
-        operators: {
-          " ": {
-            description: "empty",
-            input: z.object({}).strict(),
-            apply: (prev) => ({ model: prev }),
-          },
-        },
-      }),
-    ).toThrow(/operator name must not be empty/);
 
     // Valid view-level assetRoot & description
     const valid = defineViewer({

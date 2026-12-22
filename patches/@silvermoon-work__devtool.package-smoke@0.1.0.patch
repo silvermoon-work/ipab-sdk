@@ -11,39 +11,7 @@ index 1fa0d3467f00bf285ea8cd8274ca80ca3f3c642b..0a9f2d8e4b6c1e3a7f5d9c2b8a4e6f1d
      const pnpm = (args, cwd = root, capture = false) => execute(native ? options.pnpm : process.execPath, [...(native ? [] : [options.pnpm]), ...args], cwd, timeout, capture);
      const version = pnpm(["--version"], root, true).trim();
      if (manifest.packageManager !== `pnpm@${version}`)
-@@ -59,7 +59,7 @@ export async function packageSmoke(options) {
-             throw new Error("Non-private package must have a valid name and version.");
-         if (packages.some((entry) => entry.name === pkg.name))
-             throw new Error(`Duplicate package name: ${pkg.name}`);
--        packages.push({ name: pkg.name, path: item.path });
-+        packages.push({ name: pkg.name, version: pkg.version, path: item.path });
-     }
-     if (!packages.length)
-         throw new Error("No non-private packages to smoke-test.");
-@@ -71,23 +71,28 @@ export async function packageSmoke(options) {
-     }
-     const work = await mkdtemp(join(tmpdir(), "package-smoke-"));
-     try {
-+        const dependencies = {};
-         const overrides = {};
-         for (const [index, pkg] of packages.entries()) {
-             const archive = join(work, `package-${index}.tgz`);
-             pnpm(["pack", "--out", archive], pkg.path);
--            overrides[pkg.name] = `file:${archive.replaceAll("\\", "/")}`;
-+            const tarball = `file:${archive.replaceAll("\\", "/")}`;
-+            dependencies[pkg.name] = tarball;
-+            const overrideKey = pkg.name === "@ipab/app-sdk" ? `${pkg.name}@${pkg.version}` : pkg.name;
-+            overrides[overrideKey] = tarball;
-         }
-         const consumer = join(work, "consumer");
-         await mkdir(consumer);
-         await writeFile(join(consumer, "package.json"), JSON.stringify({
-             name: "package-smoke-consumer",
-             private: true,
-             type: "module",
--            dependencies: overrides,
-+            dependencies,
-         }));
+@@ -88,6 +88,7 @@ export async function packageSmoke(options) {
          await writeFile(join(consumer, "pnpm-workspace.yaml"), JSON.stringify({
              packages: ["."],
              overrides,

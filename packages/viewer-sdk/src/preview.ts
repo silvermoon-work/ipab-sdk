@@ -5,7 +5,8 @@ import {
   validateBundleThumbnailPath,
   type BundlePreviewMetadata,
 } from "@ipab/bundle/data";
-import type { ViewerFilePatch } from "./declarations.js";
+
+export type CardPreviewFilePatch = Readonly<Record<string, Uint8Array>>;
 
 const MAX_PREVIEW_THUMBNAIL_BYTES = 524_288;
 
@@ -128,7 +129,7 @@ function encodePreviewYaml(preview: BundlePreviewMetadata): Uint8Array {
  */
 export function createCardPreviewPatch(
   input: CardPreviewPatchInput,
-): ViewerFilePatch {
+): CardPreviewFilePatch {
   if (!isPlainObject(input)) {
     throw new Error("CardPreviewPatchInput must be a plain object");
   }

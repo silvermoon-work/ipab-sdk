@@ -22,10 +22,10 @@ The package graph is acyclic: `@ipab/app-sdk` (`0.2.0-rc.0`, Kernel ABI 1.0.0)
 depends on `@ipab/app-protocol` (`0.3.0-rc.0`) and `@ipab/kernel-client`
 (`0.3.0`) via `catalog:` in `pnpm-workspace.yaml`. Upper-layer SDKs
 (`@ipab/mcp-apps-sdk`, `@ipab/open-sdk`, `@ipab/viewer-sdk`,
-`@ipab/web-app-sdk`) currently pin published `@ipab/app-sdk@0.1.0` until their
-respective Kernel ABI 1.0.0 migrations; `@ipab/open-sdk` and `@ipab/viewer-sdk`
-depend on `@ipab/mcp-apps-sdk` via `workspace:*`, and `@ipab/bundle-preview-ui`
-is independent of those SDKs.
+`@ipab/web-app-sdk`) depend on `@ipab/app-sdk` (`0.2.0-rc.0`, Kernel ABI 1.0.0)
+via `workspace:*`; `@ipab/open-sdk` and `@ipab/viewer-sdk` depend on
+`@ipab/mcp-apps-sdk` via `workspace:*`, and `@ipab/bundle-preview-ui` is
+independent of those SDKs.
 
 Core IPAB packages (`@ipab/app-protocol`, `@ipab/kernel-client`, `@ipab/kernel`,
 `@ipab/bundle`, `@ipab/bundle-builder`, `@ipab/cli`, `@ipab/ipfs-store`) are

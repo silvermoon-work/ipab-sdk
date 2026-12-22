@@ -1,8 +1,4 @@
-import type {
-  IpabAppContext,
-  IpabChannel,
-  ShutdownRequestHandler,
-} from "@ipab/app-sdk";
+import type { KernelAppContext } from "@ipab/app-sdk";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type {
   CallToolResult,
@@ -13,9 +9,11 @@ import type { z } from "zod";
 export const MCP_APPS_PROTOCOL_VERSION = "2026-01-26" as const;
 export const MCP_APPS_EXTENSION_ID = "io.modelcontextprotocol/ui" as const;
 export const MCP_APPS_MIME_TYPE = "text/html;profile=mcp-app" as const;
-export const IPAB_MCP_CHANNEL_NAME = "ipab.mcp" as const;
 export const DEFAULT_MCP_APP_ASSET_ROOT = "resources/mcp" as const;
 export const MAX_MCP_APP_ASSET_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MCP_REQUEST_TIMEOUT_MS = 30_000;
+export const MAX_MCP_CONCURRENT_REQUESTS = 64;
+export const DEFAULT_MCP_SHUTDOWN_TIMEOUT_MS = 3_000;
 
 export type McpAppVisibility = "model" | "app";
 
@@ -99,18 +97,38 @@ export interface CreateMcpAppServerOptions {
   readonly readAppAsset?: ReadAppAsset;
 }
 
-export interface StartMcpAppOptions {
-  readonly context?: IpabAppContext;
-  readonly mcpApp: McpAppDefinition;
-  readonly metadata?: Readonly<Record<string, unknown>>;
-  readonly maxAssetBytes?: number;
-  readonly signal?: AbortSignal;
-  readonly onShutdownRequest?: ShutdownRequestHandler;
+export interface McpKernelServerFactoryContext {
+  readonly kernel: KernelAppContext;
+  readonly appCid?: string;
+  readonly argv: readonly string[];
+  readonly readAppAsset?: ReadAppAsset;
 }
 
-export interface RunningMcpApp {
-  readonly channel: IpabChannel;
-  readonly server: McpServer;
-  readonly closed: Promise<void>;
-  close(reason?: string): Promise<void>;
+export type McpServerFactory = (
+  context: McpKernelServerFactoryContext,
+) => McpServer | Promise<McpServer>;
+
+export interface CreateMcpKernelAppOptions {
+  readonly mcpApp?: McpAppDefinition;
+  readonly createServer?: McpServerFactory;
+  readonly appCid?: string;
+  readonly readAppAsset?: ReadAppAsset;
+  readonly maxAssetBytes?: number;
+  readonly requestTimeoutMs?: number;
+  readonly maxConcurrentRequests?: number;
+  readonly shutdownTimeoutMs?: number;
+  readonly onDiagnostic?: (message: string) => void;
+  readonly onStop?: (ctx: KernelAppContext) => void | Promise<void>;
+}
+
+export interface StartMcpAppOptions {
+  readonly mcpApp: McpAppDefinition;
+  readonly appCid?: string;
+  readonly readAppAsset?: ReadAppAsset;
+  readonly maxAssetBytes?: number;
+  readonly requestTimeoutMs?: number;
+  readonly maxConcurrentRequests?: number;
+  readonly shutdownTimeoutMs?: number;
+  readonly onDiagnostic?: (message: string) => void;
+  readonly onStop?: (ctx: KernelAppContext) => void | Promise<void>;
 }

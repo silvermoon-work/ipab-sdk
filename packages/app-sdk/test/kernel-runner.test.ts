@@ -665,6 +665,26 @@ describe("ABI §5 kernel app runner", { tags: ["unit"] }, () => {
     expect(h.getExitCode()).toBe(1);
   });
 
+  it("fails the stdout channel if write returns after the deadline even when the callback ran early", async () => {
+    const slowReturnStdout = new Writable({
+      write(_chunk, _enc, cb) {
+        cb();
+        const until = performance.now() + 15;
+        while (performance.now() < until) {
+          // Busy-wait past writeTimeoutMs after callback completed
+        }
+      },
+    });
+    const h = makeHarness({ stdout: slowReturnStdout, writeTimeoutMs: 5 });
+    const done = runKernelAppWithRuntime(
+      { request: (_ctx, payload) => payload },
+      h.runtime,
+    );
+    writeFrame(h.stdin, { kind: "request", id: ID_A, payload: { data: "" } });
+    await expect(done).rejects.toThrow(/stdout write timed out/);
+    expect(h.getExitCode()).toBe(1);
+  });
+
   it("enforces the single bounded shutdown watchdog on hanging cleanup and stalled drain", async () => {
     // Hanging stop()
     {
@@ -2016,5 +2036,25 @@ describe(
         expect(frames.filter((f) => f.kind === "response")).toHaveLength(1);
       },
     );
+
+    it("unrefs shutdown watchdog for process.stdin and invokes forceExit if handles linger past deadline", async () => {
+      const h = makeHarness({ watchdogMs: 40 });
+      const done = runKernelAppWithRuntime(
+        { request: (_ctx, payload) => payload },
+        {
+          ...h.runtime,
+          stdin: process.stdin,
+        },
+      );
+      process.stdin.emit("data", Buffer.from('{"kind":"stop"}\n', "utf8"));
+      await done;
+      expect(h.getExitCode()).toBeUndefined();
+      // Keep event loop alive briefly past watchdogMs to verify the unref'd post-exit guard fires
+      await new Promise((r) => setTimeout(r, 80));
+      expect(h.getForceExitCode()).toBe(1);
+      expect(h.getStderrText()).toContain(
+        "App handles still open after shutdown deadline",
+      );
+    });
   },
 );

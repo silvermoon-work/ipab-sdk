@@ -14,7 +14,7 @@ catalog:
   "@ipab/bundle-builder": 0.1.0
   "@ipab/cli": 0.1.0
   "@ipab/ipfs-store": 0.1.0
-  "@ipab/kernel": 0.3.0
+  "@ipab/kernel": 0.3.1-rc.0
   "@ipab/kernel-client": 0.3.0
   "@modelcontextprotocol/sdk": 1.32.2
   zod: 4.6.7
@@ -48,13 +48,13 @@ minimumReleaseAgeExclude:
   - "@ipab/bundle-builder@0.1.0"
   - "@ipab/cli@0.1.0"
   - "@ipab/ipfs-store@0.1.0"
-  - "@ipab/kernel@0.3.0"
+  - "@ipab/kernel@0.3.1-rc.0"
   - "@ipab/kernel-client@0.3.0"
-  - "@ipab/kernel-darwin-arm64@0.3.0"
-  - "@ipab/kernel-darwin-x64@0.3.0"
-  - "@ipab/kernel-linux-arm64-gnu@0.3.0"
-  - "@ipab/kernel-linux-x64-gnu@0.3.0"
-  - "@ipab/kernel-win32-arm64-msvc@0.3.0"
-  - "@ipab/kernel-win32-x64-msvc@0.3.0"
+  - "@ipab/kernel-darwin-arm64@0.3.1-rc.0"
+  - "@ipab/kernel-darwin-x64@0.3.1-rc.0"
+  - "@ipab/kernel-linux-arm64-gnu@0.3.1-rc.0"
+  - "@ipab/kernel-linux-x64-gnu@0.3.1-rc.0"
+  - "@ipab/kernel-win32-arm64-msvc@0.3.1-rc.0"
+  - "@ipab/kernel-win32-x64-msvc@0.3.1-rc.0"
 patchedDependencies:
   "@silvermoon-work/devtool.package-smoke@0.1.0": patches/@silvermoon-work__devtool.package-smoke@0.1.0.patch

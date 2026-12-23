@@ -183,7 +183,7 @@ describe(
           const client = new KernelClient({ stateDir });
           await waitForDaemonReady(client, 10_000);
           const hostInfo = await client.kernel.inspect();
-          expect(hostInfo.implementation.version).toBe("0.3.0");
+          expect(hostInfo.implementation.version).toBe("0.3.1-rc.0");
 
           const rosterJws = signCompactJws(coldRoot, "ipab-roster-v1+jws", {
             root: coldRoot.keyId,

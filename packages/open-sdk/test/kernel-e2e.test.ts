@@ -244,7 +244,7 @@ describe(
   { tags: ["release-e2e"] },
   () => {
     it(
-      "verifies MCP initialize/tool/asset read, Viewer query, Editor derive + readback + CAS submit, and clean session.stop against live ipab-kernel@0.3.0",
+      "verifies MCP initialize/tool/asset read, Viewer query, Editor derive + readback + CAS submit, and clean session.stop against live ipab-kernel@0.3.1-rc.0",
       { timeout: 90_000 },
       async () => {
         const runId = randomUUID().slice(0, 8);
@@ -286,7 +286,7 @@ describe(
           const client = new KernelClient({ stateDir });
           await waitForDaemonReady(client, 10_000);
           const hostInfo = await client.kernel.inspect();
-          expect(hostInfo.implementation.version).toBe("0.3.0");
+          expect(hostInfo.implementation.version).toBe("0.3.1-rc.0");
 
           const rosterJws = signCompactJws(coldRoot, "ipab-roster-v1+jws", {
             root: coldRoot.keyId,

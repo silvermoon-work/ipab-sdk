@@ -211,7 +211,7 @@ describe(
 
           const hostInfo = await client.kernel.inspect();
           expect(hostInfo.abiVersion).toMatch(/^1\./);
-          expect(hostInfo.implementation.version).toBe("0.3.0");
+          expect(hostInfo.implementation.version).toBe("0.3.1-rc.0");
 
           const kernelRoot = dirname(
             dirname(fileURLToPath(import.meta.resolve("@ipab/kernel"))),
@@ -225,7 +225,7 @@ describe(
           const installedClientPkg = JSON.parse(
             await readFile(join(clientRoot, "package.json"), "utf8"),
           ) as { version?: string };
-          expect(installedKernelPkg.version).toBe("0.3.0");
+          expect(installedKernelPkg.version).toBe("0.3.1-rc.0");
           expect(installedClientPkg.version).toBe("0.3.0");
 
           // 1. Install cold-root-signed Roster authorizing this device's hot key
@@ -936,7 +936,7 @@ export async function bad(ctx: KernelAppContext): Promise<void> {
           await waitForDaemonReady(client, 10_000);
 
           const hostInfo = await client.kernel.inspect();
-          expect(hostInfo.implementation.version).toBe("0.3.0");
+          expect(hostInfo.implementation.version).toBe("0.3.1-rc.0");
 
           const roster1Jws = signCompactJws(coldRoot, "ipab-roster-v1+jws", {
             root: coldRoot.keyId,

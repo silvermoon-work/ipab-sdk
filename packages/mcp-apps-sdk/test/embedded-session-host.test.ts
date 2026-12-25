@@ -1472,14 +1472,13 @@ describe(
       expect(normalizeOpenRequestFromIndex).toBe(
         normalizeEmbedSessionOpenRequest,
       );
+      expectTypeOf<Extract<keyof IndexTargetRequest, "swarm">>().toBeNever();
+      expectTypeOf<Extract<keyof IndexTargetSpec, "swarm">>().toBeNever();
       expectTypeOf<
-        Extract<
-          | keyof IndexTargetRequest
-          | keyof IndexTargetSpec
-          | keyof EmbedSessionTargetRequest
-          | keyof EmbedSessionTargetSpec,
-          "swarm"
-        >
+        Extract<keyof EmbedSessionTargetRequest, "swarm">
+      >().toBeNever();
+      expectTypeOf<
+        Extract<keyof EmbedSessionTargetSpec, "swarm">
       >().toBeNever();
     });
 

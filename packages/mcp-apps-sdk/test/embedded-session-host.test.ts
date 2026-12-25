@@ -7,6 +7,9 @@ import {
   DEFAULT_EMBED_AUTO_HEIGHT_SIZING as INDEX_DEFAULT_AUTO_HEIGHT,
   DEFAULT_EMBED_CONTROL_PARAMS as INDEX_DEFAULT_CONTROL_PARAMS,
   DEFAULT_EMBED_LIMITS_CONFIG as INDEX_DEFAULT_LIMITS,
+  normalizeEmbedSessionOpenRequest as normalizeOpenRequestFromIndex,
+  type EmbedSessionTargetRequest as IndexTargetRequest,
+  type EmbedSessionTargetSpec as IndexTargetSpec,
 } from "../src/index.js";
 import {
   connectMcpAppView,
@@ -36,6 +39,8 @@ import {
   type EmbedRpcRequest,
   type EmbedRpcResponse,
   type EmbedSessionSnapshot,
+  type EmbedSessionTargetRequest,
+  type EmbedSessionTargetSpec,
   type EmbedWebAppSessionHandle,
   type EmbeddedSessionContainerLike,
   type EmbeddedSessionDocumentLike,
@@ -85,7 +90,7 @@ function makeSnapshot(
     sessionId: "s4",
     mode: "open",
     status: "active",
-    target: "ipab://local/notes/demo",
+    target: "/notes/demo",
     bundleCid: "bafybundle",
     appCid: "bafyapp",
     readOnly: false,
@@ -1463,10 +1468,24 @@ describe(
       expect(INDEX_DEFAULT_LIMITS).toBe(DEFAULT_EMBED_LIMITS_CONFIG);
     });
 
+    it("exposes the single-tree target contract from both entry points", () => {
+      expect(normalizeOpenRequestFromIndex).toBe(
+        normalizeEmbedSessionOpenRequest,
+      );
+      expectTypeOf<Extract<keyof IndexTargetRequest, "swarm">>().toBeNever();
+      expectTypeOf<Extract<keyof IndexTargetSpec, "swarm">>().toBeNever();
+      expectTypeOf<
+        Extract<keyof EmbedSessionTargetRequest, "swarm">
+      >().toBeNever();
+      expectTypeOf<
+        Extract<keyof EmbedSessionTargetSpec, "swarm">
+      >().toBeNever();
+    });
+
     it("normalizes session and target open requests with zero undefined fields", () => {
       const minimalSession = normalizeEmbedSessionOpenRequest({
         kind: "session",
-        sessionId: "s1",
+        sessionId: " s1 ",
       });
       expect(minimalSession).toEqual({
         kind: "session",
@@ -1480,7 +1499,7 @@ describe(
         normalizeEmbedSessionOpenRequest({
           kind: "session",
           sessionId: "s1",
-          viewUri: "ui://note/main",
+          viewUri: " ui://note/main ",
           readOnly: true,
         }),
       ).toEqual({
@@ -1492,12 +1511,11 @@ describe(
 
       const minimalTarget = normalizeEmbedSessionOpenRequest({
         kind: "target",
-        target: "ipab://local/notes/a",
+        target: "  /notes/a  ",
       });
-      expect(minimalTarget).toEqual({
+      expect(minimalTarget).toStrictEqual({
         kind: "target",
-        target: "ipab://local/notes/a",
-        swarm: null,
+        target: "/notes/a",
         appCid: null,
         newSession: false,
         viewUri: null,
@@ -1509,46 +1527,46 @@ describe(
         normalizeEmbedSessionOpenRequest({
           kind: "target",
           target: "bafy...",
-          swarm: "team",
-          appCid: "bafyapp",
+          appCid: " bafyapp ",
           newSession: true,
-          viewUri: "ui://app/v2",
+          viewUri: " ui://app/v2 ",
           readOnly: true,
         }),
       ).toEqual({
         kind: "target",
         target: "bafy...",
-        swarm: "team",
         appCid: "bafyapp",
         newSession: true,
         viewUri: "ui://app/v2",
         readOnly: true,
       });
 
-      // Blank optional strings normalize to null; empty required keys reject.
-      expect(
-        normalizeEmbedSessionOpenRequest({
-          kind: "target",
-          target: "  ipab://local/notes/a  ",
-          swarm: "   ",
-          appCid: null,
-        }),
-      ).toEqual({
+      const requestWithExtraKey = {
         kind: "target",
-        target: "ipab://local/notes/a",
-        swarm: null,
-        appCid: null,
-        newSession: false,
-        viewUri: null,
-        readOnly: false,
-      });
-      expect(() =>
-        normalizeEmbedSessionOpenRequest({ kind: "session", sessionId: "   " }),
-      ).toThrow(RangeError);
-      expect(() =>
-        normalizeEmbedSessionOpenRequest({ kind: "target", target: "" }),
-      ).toThrow(RangeError);
+        target: "/notes/a",
+        swarm: "team",
+        appCid: "   ",
+        viewUri: "   ",
+      } as const;
+      expect(
+        normalizeEmbedSessionOpenRequest(requestWithExtraKey),
+      ).toStrictEqual(minimalTarget);
     });
+
+    it.each(["", "   "])(
+      "rejects empty or blank required keys (%j)",
+      (value) => {
+        expect(() =>
+          normalizeEmbedSessionOpenRequest({
+            kind: "session",
+            sessionId: value,
+          }),
+        ).toThrow(RangeError);
+        expect(() =>
+          normalizeEmbedSessionOpenRequest({ kind: "target", target: value }),
+        ).toThrow(RangeError);
+      },
+    );
 
     it("resolves control params and sizing policies and rejects invalid bounds", () => {
       expect(resolveEmbedControlParams()).toEqual(DEFAULT_EMBED_CONTROL_PARAMS);

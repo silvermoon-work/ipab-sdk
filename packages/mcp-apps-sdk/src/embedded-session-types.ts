@@ -103,7 +103,6 @@ export interface EmbedSessionAttachSpec {
 export interface EmbedSessionTargetSpec {
   readonly kind: "target";
   readonly target: string;
-  readonly swarm: string | null;
   readonly appCid: string | null;
   readonly newSession: boolean;
   readonly viewUri: string | null;
@@ -542,7 +541,6 @@ export function normalizeEmbedSessionOpenRequest(
   return {
     kind: "target",
     target: assertNonEmptyString(request.target, "target"),
-    swarm: normalizeOptionalNullableString(request.swarm),
     appCid: normalizeOptionalNullableString(request.appCid),
     newSession: request.newSession ?? false,
     viewUri: normalizeOptionalNullableString(request.viewUri),

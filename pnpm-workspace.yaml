@@ -12,7 +12,6 @@ catalog:
   "@ipab/app-protocol": 0.3.0-rc.0
   "@ipab/bundle": 0.1.0
   "@ipab/bundle-builder": 0.1.0
-  "@ipab/cli": 0.1.0
   "@ipab/ipfs-store": 0.1.0
   "@ipab/kernel": 0.3.0
   "@ipab/kernel-client": 0.3.0

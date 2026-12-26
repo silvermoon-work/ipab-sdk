@@ -201,9 +201,9 @@ describe("browser port client", { tags: ["mock"] }, () => {
       validDownloadPaths.map((path) => ({ type: "download", path })),
     );
     for (const path of invalidDownloadPaths) {
-      expect(() => client.download(path), JSON.stringify(path)).toThrow(
-        "Invalid resource download path",
-      );
+      expect(() => {
+        client.download(path);
+      }, JSON.stringify(path)).toThrow("Invalid resource download path");
     }
     expect(port.messages).toHaveLength(
       beforeDownloads + validDownloadPaths.length,

@@ -1,69 +1,22 @@
-import { runInNewContext } from "node:vm";
-import { expect, it, vi } from "vitest";
-import { hostPage } from "../src/host.js";
+import { describe, expect, it } from "vitest";
+import { loadHost } from "./host-fixture.js";
+import {
+  invalidDownloadPaths,
+  validDownloadPaths,
+} from "./resource-path-fixtures.js";
 
-it(
-  "executes the framework bridge without loading author code in the host",
-  { tags: ["mock"] },
-  async () => {
-    const handlers = new Map<string, (event?: unknown) => unknown>();
-    const frameWindow = { postMessage: vi.fn() };
-    const port = {
-      postMessage: vi.fn(),
-      close: vi.fn(),
-      start: vi.fn(),
-      onmessage: undefined as
-        undefined | ((event: { data: unknown }) => Promise<void>),
-    };
-    const channel = { port1: port, port2: {} };
-    const calls: { path: string; data: Record<string, unknown> }[] = [];
-    let polling!: () => void;
-    const pollEntered = new Promise<void>((resolve) => {
-      polling = resolve;
-    });
-    const page = hostPage("secret");
-    expect(page).toContain(
-      '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    );
-    const script = page.match(/<script[^>]*>([\s\S]*)<\/script>/)![1]!;
-    runInNewContext(script, {
-      document: { querySelector: () => ({ contentWindow: frameWindow }) },
-      window: {
-        addEventListener: (
-          name: string,
-          handler: (event?: unknown) => unknown,
-        ) => {
-          handlers.set(name, handler);
-        },
-      },
-      MessageChannel: function () {
-        return channel;
-      },
-      async fetch(
-        path: string,
-        options: { headers: Record<string, string>; body: string },
-      ) {
-        expect(options.headers["X-IPAB-Web"]).toBe("secret");
-        calls.push({
-          path,
-          data: JSON.parse(options.body) as Record<string, unknown>,
-        });
-        if (path === "/poll") {
-          polling();
-          return new Promise(() => {});
-        }
-        return {
-          ok: true,
-          json: () =>
-            Promise.resolve(
-              path === "/session"
-                ? { session: "tab" }
-                : { type: "result", id: "r1", value: "hello" },
-            ),
-        };
-      },
-    });
-    const connect = handlers.get("message")!;
+describe("framework host", { tags: ["mock"] }, () => {
+  it("executes the bridge without loading author code in the host", async () => {
+    const {
+      calls,
+      channel,
+      connect,
+      connectFrame,
+      frameWindow,
+      handlers,
+      port,
+      send,
+    } = loadHost();
     await connect({ source: {}, origin: "null", data: "ipab:connect" });
     await connect({
       source: frameWindow,
@@ -71,19 +24,16 @@ it(
       data: "ipab:connect",
     });
     expect(calls).toEqual([]);
-    void connect({ source: frameWindow, origin: "null", data: "ipab:connect" });
-    await pollEntered;
+    await connectFrame();
     expect(frameWindow.postMessage).toHaveBeenCalledWith("ipab:port", "*", [
       channel.port2,
     ]);
-    await port.onmessage!({
-      data: {
-        type: "call",
-        id: "r1",
-        method: "greet",
-        input: "name",
-        session: "forged",
-      },
+    await send({
+      type: "call",
+      id: "r1",
+      method: "greet",
+      input: "name",
+      session: "forged",
     });
     expect(calls.at(-1)).toEqual({
       path: "/call",
@@ -100,12 +50,37 @@ it(
       id: "r1",
       value: "hello",
     });
-    await port.onmessage!({ data: { type: "cancel", id: "r1" } });
+    await send({ type: "cancel", id: "r1" });
     expect(calls.at(-1)?.path).toBe("/cancel");
-    await port.onmessage!({ data: { type: "close" } });
+    await send({ type: "close" });
     expect(calls.at(-1)?.path).toBe("/disconnect");
     expect(port.close).toHaveBeenCalledOnce();
     handlers.get("pagehide")!();
     expect(port.close).toHaveBeenCalledOnce();
-  },
-);
+  });
+
+  it("blocks invalid direct port downloads and leaves the connection usable", async () => {
+    const { anchors, append, calls, connectFrame, port, send } = loadHost();
+    await connectFrame();
+    const callsBefore = calls.length;
+    for (const path of [...invalidDownloadPaths, null, 123, {}]) {
+      await send({ type: "download", path });
+      expect(anchors, JSON.stringify(path)).toHaveLength(0);
+    }
+    expect(append).not.toHaveBeenCalled();
+    expect(port.close).not.toHaveBeenCalled();
+
+    for (const path of validDownloadPaths) {
+      await send({ type: "download", path });
+      const anchor = anchors.at(-1)!;
+      expect(anchor.href).toBe(path);
+      expect(anchor.download).toBe("");
+      expect(append).toHaveBeenLastCalledWith(anchor);
+      expect(anchor.click).toHaveBeenCalledOnce();
+      expect(anchor.remove).toHaveBeenCalledOnce();
+    }
+    expect(anchors).toHaveLength(validDownloadPaths.length);
+    expect(calls).toHaveLength(callsBefore);
+    expect(port.postMessage).not.toHaveBeenCalled();
+  });
+});

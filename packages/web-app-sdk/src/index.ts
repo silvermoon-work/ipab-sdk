@@ -18,6 +18,7 @@ import {
 import { CID } from "multiformats/cid";
 import { hostPage } from "./host.js";
 import {
+  decodeRelativePath,
   errorReply,
   hasControlChar,
   json,
@@ -299,41 +300,18 @@ const mime: Record<string, string> = {
   woff2: "font/woff2",
 };
 
-function safePath(path: string): string {
+function safeAssetPath(path: unknown): string {
   if (
-    !path ||
+    typeof path !== "string" ||
     path
       .split("/")
-      .some((part) => !/^[a-zA-Z0-9_@.-]+$/.test(part) || part.startsWith("."))
+      .some(
+        (part) =>
+          !part || /[^a-zA-Z0-9_@.#% -]/.test(part) || part.startsWith("."),
+      )
   )
     throw new Error("Invalid asset path");
   return path;
-}
-
-function safeResourceRelativePath(rawPathname: string): string {
-  if (!rawPathname) throw new Error("Invalid resource path");
-  const segments = rawPathname.split("/");
-  const decodedSegments: string[] = [];
-  for (const segment of segments) {
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(segment);
-    } catch {
-      throw new Error("Invalid resource path");
-    }
-    if (
-      !decoded ||
-      decoded === "." ||
-      decoded === ".." ||
-      decoded.includes("/") ||
-      decoded.includes("\\") ||
-      hasControlChar(decoded)
-    ) {
-      throw new Error("Invalid resource path");
-    }
-    decodedSegments.push(decoded);
-  }
-  return decodedSegments.join("/");
 }
 
 function sanitizeDownloadFilename(filename: string): string {
@@ -388,7 +366,7 @@ function validateWebAppOptions(options: CreateWebKernelAppOptions): {
   readonly disconnectGraceMs: number;
   readonly shutdownTimeoutMs: number;
 } {
-  const root = safePath(options.frontendRoot);
+  const root = safeAssetPath(options.frontendRoot);
   for (const method of Object.keys(options.handlers)) {
     name(method);
     if (!options.handlers[method]?.[methodBrand])
@@ -647,7 +625,11 @@ async function startWebHttpServer(
         reply(response, {}, 403);
         return;
       }
-      const relative = safePath(decodeURIComponent(path.slice(7)));
+      if (path.includes("#") || path.includes("?"))
+        throw new Error("Invalid asset path");
+      const relative = safeAssetPath(
+        decodeRelativePath(path.slice("/frame/".length), "Invalid asset path"),
+      );
       const type = mime[relative.split(".").at(-1)!];
       if (!type) {
         reply(response, {}, 415);
@@ -712,11 +694,11 @@ async function startWebHttpServer(
         reply(response, {}, 404);
         return;
       }
-      const queryOrHash = path.search(/[?#]/);
-      const rawPathname =
-        queryOrHash === -1 ? path : path.slice(0, queryOrHash);
-      const relative = safeResourceRelativePath(
+      if (path.includes("#")) throw new Error("Invalid resource path");
+      const rawPathname = path.split("?", 1)[0]!;
+      const relative = decodeRelativePath(
         rawPathname.slice("/resources/".length),
+        "Invalid resource path",
       );
       const controller = new AbortController();
       assets.add(controller);

@@ -96,38 +96,48 @@ export function hasControlChar(value: string): boolean {
   return false;
 }
 
-export function safeResourceDownloadPath(value: string): string {
+export function decodeRelativePath(
+  encoded: string,
+  errorMessage: string,
+): string {
+  return encoded
+    .split("/")
+    .map((segment) => {
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(segment);
+      } catch {
+        throw new Error(errorMessage);
+      }
+      if (
+        !decoded ||
+        decoded === "." ||
+        decoded === ".." ||
+        decoded.includes("/") ||
+        decoded.includes("\\") ||
+        hasControlChar(decoded)
+      ) {
+        throw new Error(errorMessage);
+      }
+      return decoded;
+    })
+    .join("/");
+}
+
+export function safeResourceDownloadPath(value: unknown): string {
+  const errorMessage = "Invalid resource download path";
   if (
+    typeof value !== "string" ||
     !value.startsWith("/resources/") ||
-    value.length <= "/resources/".length ||
     value.length > 2048 ||
     value.includes("\\") ||
+    value.includes("#") ||
     hasControlChar(value)
   ) {
-    throw new Error("Invalid resource download path");
+    throw new Error(errorMessage);
   }
-  const queryIndex = value.indexOf("?");
-  const pathname = queryIndex >= 0 ? value.slice(0, queryIndex) : value;
-  const relative = pathname.slice("/resources/".length);
-  if (!relative) throw new Error("Invalid resource download path");
-  for (const segment of relative.split("/")) {
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(segment);
-    } catch {
-      throw new Error("Invalid resource download path");
-    }
-    if (
-      !decoded ||
-      decoded === "." ||
-      decoded === ".." ||
-      decoded.includes("/") ||
-      decoded.includes("\\") ||
-      hasControlChar(decoded)
-    ) {
-      throw new Error("Invalid resource download path");
-    }
-  }
+  const pathname = value.split("?", 1)[0]!;
+  decodeRelativePath(pathname.slice("/resources/".length), errorMessage);
   return value;
 }
 

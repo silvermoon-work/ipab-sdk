@@ -55,7 +55,7 @@ await runWebApp({
 - **Asset streaming**: streams static frontend assets from the App Bundle via
   `ctx.client.downloadFile({ target: { root: appCid, path: "/..." } })` using
   `--app-cid` from `ctx.argv` or `options.appCid`, or a custom
-  `options.readAsset(path, signal)` reader.
+  `options.readAsset(path, { signal })` reader.
 - **Browser launch**: `openBrowser` defaults to `false` under Kernel ABI 1.0.0
   so the Host controls browser opening; `--no-open` in `ctx.argv` always
   disables launching.
@@ -92,6 +92,36 @@ at `GET /resources/<path>` with
 `Content-Security-Policy: default-src 'none'; sandbox` and streaming
 backpressure), and browser frontends may request host-mediated attachment
 downloads via `connection.download("/resources/...")`.
+
+## 内容路径与 URL 编码
+
+**原始路径**不做 URI 解码或规范化。`frontendRoot` 是原始相对目录；
+`readAsset(path, { signal })` 收到包含该目录的原始相对路径（无前导 `/`），
+默认 Bundle 读取则把同一路径加上前导 `/` 传给
+`downloadFile({ target: { root: appCid, path }, signal })`，CID 不变。
+`readResource(relative, { signal })` 收到无前导 `/`、无路由前缀和查询的
+原始相对路径。
+
+**URL 入口** `/frame/<suffix>`、`/resources/<suffix>` 与
+`connection.download("/resources/<suffix>")` 接收逐段编码的路径。用
+`p.split("/").map(encodeURIComponent).join("/")` 从原始相对路径 `p`
+生成后缀，不要对整个路径编码，也不要再解码 reader 收到的路径。
+动态资源允许查询参数（如 `?rev=2`），但查询不改变资源身份。
+
+| 原始内容路径        | URL 路径后缀            |
+| ------------------- | ----------------------- |
+| `issue #37.md`      | `issue%20%2337.md`      |
+| `100% complete.txt` | `100%25%20complete.txt` |
+| `C#/%20literal.txt` | `C%23/%2520literal.txt` |
+| `a%20b.txt`         | `a%2520b.txt`           |
+| `a b.txt`           | `a%20b.txt`             |
+| `a%.txt`            | `a%25.txt`              |
+
+字面 `%20` 不等于空格。URL 中裸 `#` 引出片段，不属于文件名，浏览器也不会
+将片段发送给服务器；下载接口拒绝含裸 `#` 的 URL，文件名中的 `#` 必须写成
+`%23`。静态 `/frame/` 的 MIME 限制不变，不支持 `.md` 或 `.txt`；
+例如 `frontendRoot: "web#/%20/100%"` 与 `/frame/C%23/a%2520b.js`
+对应 `readAsset` 的 `web#/%20/100%/C#/a%20b.js`。
 
 Development: `pnpm --filter @ipab/web-app-sdk build`, `typecheck`, `test`, and
 `test-coverage` use the shared runner/configuration.

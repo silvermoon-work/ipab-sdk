@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectWebApp } from "../src/browser.js";
+import {
+  invalidDownloadPaths,
+  validDownloadPaths,
+} from "./resource-path-fixtures.js";
 
 class Port {
   onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
@@ -191,18 +195,19 @@ describe("browser port client", { tags: ["mock"] }, () => {
     port.receive({ type: "result", id: "r1", value: largeValue });
     await expect(pending).resolves.toBe(largeValue);
 
-    client.download("/resources/export.html");
-    expect(port.messages.at(-1)).toEqual({
-      type: "download",
-      path: "/resources/export.html",
-    });
-
-    expect(() => {
-      client.download("https://evil.example/x");
-    }).toThrow("Invalid resource download path");
-    expect(() => {
-      client.download("/resources/../secret.txt");
-    }).toThrow("Invalid resource download path");
+    const beforeDownloads = port.messages.length;
+    for (const path of validDownloadPaths) client.download(path);
+    expect(port.messages.slice(beforeDownloads)).toEqual(
+      validDownloadPaths.map((path) => ({ type: "download", path })),
+    );
+    for (const path of invalidDownloadPaths) {
+      expect(() => {
+        client.download(path);
+      }, JSON.stringify(path)).toThrow("Invalid resource download path");
+    }
+    expect(port.messages).toHaveLength(
+      beforeDownloads + validDownloadPaths.length,
+    );
 
     client.close();
     expect(() => {

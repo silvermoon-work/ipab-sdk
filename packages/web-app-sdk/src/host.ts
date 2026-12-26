@@ -5,6 +5,19 @@ export function hostPage(secret: string): string {
 <script nonce="${secret}">
 const frame = document.querySelector("iframe");
 let port, session, stopped = false;
+function hasInvalidDownloadChar(value) {
+  return Array.from(value).some(c=>{const k=c.charCodeAt(0);return k<32||k===127||k===92;});
+}
+function isDownloadPath(path) {
+  const prefix="/resources/";
+  if(typeof path!=="string" || !path.startsWith(prefix) || path.length>2048 || path.includes("#") || hasInvalidDownloadChar(path)) return false;
+  const pathname=path.split("?",1)[0];
+  return pathname.slice(prefix.length).split("/").every(segment=>{
+    let decoded;
+    try { decoded=decodeURIComponent(segment); } catch { return false; }
+    return decoded!=="" && decoded!=="." && decoded!==".." && !decoded.includes("/") && !hasInvalidDownloadChar(decoded);
+  });
+}
 async function post(path, data) {
   const response = await fetch(path, {method:"POST",headers:{"Content-Type":"application/json","X-IPAB-Web":"${secret}"},body:JSON.stringify(data),keepalive:path==="/disconnect"});
   if(!response.ok) throw Error("Bridge unavailable");
@@ -28,7 +41,7 @@ window.addEventListener("message", async event => {
       try {
         if(data && data.type==="close") { disconnect(); return; }
         if(data && data.type==="download") {
-          if(typeof data.path==="string" && data.path.startsWith("/resources/") && data.path.length>11 && data.path.length<=2048 && !Array.from(data.path).some(c=>{const k=c.charCodeAt(0);return k<32||k===127||k===92;})) {
+          if(isDownloadPath(data.path)) {
             const a=document.createElement("a");
             a.href=data.path;
             a.download="";

@@ -1,4 +1,5 @@
 import { request as httpRequest } from "node:http";
+import { createConnection } from "node:net";
 import * as processes from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -16,6 +17,12 @@ import {
   type WebAppMethod,
   type WebStartResponse,
 } from "../src/index.js";
+import { loadHost } from "./host-fixture.js";
+import {
+  invalidPathSuffixes,
+  maxDownloadPath,
+  resourcePaths,
+} from "./resource-path-fixtures.js";
 
 vi.mock("node:child_process", async () => {
   const original =
@@ -156,6 +163,33 @@ async function start(
     paths,
     stop: () => app.stop!(ctx),
   };
+}
+
+function rawGet(url: string, path: string, origin?: string): Promise<string> {
+  const target = new URL(url);
+  return new Promise((resolve, reject) => {
+    const socket = createConnection(
+      Number(target.port),
+      target.hostname,
+      () => {
+        socket.write(
+          `GET ${path} HTTP/1.1\r\nHost: ${target.host}\r\nConnection: close\r\n${origin ? `Origin: ${origin}\r\n` : ""}\r\n`,
+        );
+      },
+    );
+    let response = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      response += chunk;
+    });
+    socket.once("error", reject);
+    socket.once("end", () => {
+      resolve(response);
+    });
+    socket.setTimeout(2000, () => {
+      socket.destroy(new Error("Raw HTTP response timeout"));
+    });
+  });
 }
 
 describe("local server", { tags: ["release-e2e"] }, () => {
@@ -796,43 +830,191 @@ describe("local server", { tags: ["release-e2e"] }, () => {
     ).toBe(400);
   });
 
-  it("blocks raw and encoded /frame/ traversal and malformed percent-encoding without reading outside frontendRoot", async () => {
-    const app = await start();
-    const rawGet = (
-      rawPath: string,
-      headers: Record<string, string> = {},
-    ): Promise<number> => {
-      const target = new URL(app.url);
-      return new Promise((resolve, reject) => {
-        const req = httpRequest(
-          {
-            hostname: target.hostname,
-            port: Number(target.port),
-            path: rawPath,
-            method: "GET",
-            headers,
+  it("reads exact static asset names under a literal root and preserves MIME and index dispatch", async () => {
+    const root = "web#/%20/100%";
+    const cases = [
+      ["C%23/a%2520b.js", "C#/a%20b.js", "literal percent"],
+      ["C%23/a%20b.js", "C#/a b.js", "space"],
+      ["100%25%20ok.css", "100% ok.css", "CSS"],
+      ["a%25.js", "a%.js", "bare percent"],
+      ["issue%20%2337.js", "issue #37.js", "literal hash"],
+      ["nested/index.html", "nested/index.html", "nested index"],
+    ] as const;
+    const files = new Map<string, string>([
+      ...cases.map(([, path, body]): [string, string] => [
+        `${root}/${path}`,
+        body,
+      ]),
+      [`${root}/issue .js`, "truncated name"],
+    ]);
+    const readAsset = vi.fn((path: string) => {
+      const body = files.get(path);
+      if (body === undefined) throw new Error("Missing exact asset");
+      return Promise.resolve(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(UTF8_ENCODER.encode(body));
+            controller.close();
           },
-          (res) => {
-            res.resume();
-            res.once("end", () => {
-              resolve(res.statusCode ?? 0);
-            });
-          },
-        );
-        req.once("error", reject);
-        req.end();
-      });
-    };
-
-    for (const badPath of [
-      "/frame/%2e%2e/secret.js",
-      "/frame/..%2fsecret.js",
-      "/frame/../secret.js",
-      "/frame/%E0%A4%A",
-    ]) {
-      expect(await rawGet(badPath)).toBe(400);
+        }),
+      );
+    });
+    const renderFrontend = vi.fn().mockResolvedValue("rendered index");
+    const app = await start({ frontendRoot: root, readAsset, renderFrontend });
+    for (const [suffix, , body] of cases) {
+      const response = await fetch(new URL(`/frame/${suffix}`, app.url));
+      expect(response.status).toBe(200);
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(
+        Buffer.from(body),
+      );
     }
-    expect(app.paths).toEqual([]);
+    for (const suffix of ["issue%20%2337.md", "100%25%20complete.txt"]) {
+      expect((await fetch(new URL(`/frame/${suffix}`, app.url))).status).toBe(
+        415,
+      );
+    }
+    expect(
+      await fetch(new URL("/frame/index.html", app.url)).then((response) =>
+        response.text(),
+      ),
+    ).toBe("rendered index");
+    expect(renderFrontend).toHaveBeenCalledOnce();
+    expect(readAsset.mock.calls.map(([path]) => path)).toEqual(
+      cases.map(([, path]) => `${root}/${path}`),
+    );
+  });
+
+  it("rejects invalid raw frontend roots before starting the service", () => {
+    const readAsset = vi.fn();
+    for (const frontendRoot of [
+      "",
+      "web//app",
+      "web/.hidden",
+      "web/../app",
+      "web\\app",
+      "web\tapp",
+      "web\n",
+      "web\x7f",
+      "web$app",
+    ]) {
+      expect(() =>
+        createWebKernelApp({ frontendRoot, readAsset, handlers: {} }),
+      ).toThrow("Invalid asset path");
+    }
+    expect(() => {
+      // @ts-expect-error Exercise a JavaScript caller missing the required option.
+      createWebKernelApp({ readAsset, handlers: {} });
+    }).toThrow("Invalid asset path");
+    expect(readAsset).not.toHaveBeenCalled();
+  });
+
+  it("reads exact resource bytes both directly and from the generated host's download href", async () => {
+    const longPath = `${maxDownloadPath}a`;
+    const files = new Map<string, Uint8Array>(
+      [
+        ...resourcePaths.map(([path]) => path),
+        longPath.slice("/resources/".length),
+      ].map((path, i) => [path, new Uint8Array([0, i + 1, 255])]),
+    );
+    const readResource = vi.fn((path: string) => {
+      const body = files.get(path);
+      return Promise.resolve(
+        body
+          ? {
+              contentType: "application/octet-stream",
+              body,
+              filename: "resource",
+            }
+          : null,
+      );
+    });
+    const app = await start({ readResource });
+    const host = loadHost(app.secret, app.page);
+    await host.connectFrame();
+    const expectedPaths: string[] = [];
+    for (const [path, suffix] of resourcePaths) {
+      const urlPath = `/resources/${suffix}`;
+      await host.send({ type: "download", path: urlPath });
+      const anchor = host.anchors.at(-1)!;
+      expect(anchor.click).toHaveBeenCalledOnce();
+      for (const href of [urlPath, anchor.href]) {
+        const response = await fetch(new URL(href, app.url));
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-disposition")).toBe(
+          'attachment; filename="resource"',
+        );
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(
+          files.get(path),
+        );
+        expectedPaths.push(path);
+      }
+    }
+    const long = await fetch(new URL(longPath, app.url));
+    expect(long.status).toBe(200);
+    const longRelative = longPath.slice("/resources/".length);
+    expect(new Uint8Array(await long.arrayBuffer())).toEqual(
+      files.get(longRelative),
+    );
+    expectedPaths.push(longRelative);
+
+    // Fetch strips the fragment; only the literal, encoded hash selects the file.
+    expect(
+      (await fetch(new URL("/resources/issue%20#37.md", app.url))).status,
+    ).toBe(404);
+    expectedPaths.push("issue ");
+    expect(readResource.mock.calls.map(([path]) => path)).toEqual(
+      expectedPaths,
+    );
+  });
+
+  it("rejects invalid raw request targets before render or reader calls", async () => {
+    const readAsset = vi.fn();
+    const readResource = vi.fn();
+    const renderFrontend = vi.fn();
+    const app = await start({ readAsset, readResource, renderFrontend });
+    for (const route of ["/frame/", "/resources/"]) {
+      for (const suffix of invalidPathSuffixes) {
+        const path = route + suffix;
+        const result = await rawGet(app.url, path);
+        expect(result, JSON.stringify(path)).toMatch(/^HTTP\/1\.1 400 /);
+        // Whitespace/DEL may be rejected by Node's HTTP parser, not the SDK.
+        if (!/[ \n\x7f]/.test(path)) {
+          expect(result, JSON.stringify(path)).toContain('"code":"BadRequest"');
+        }
+      }
+      expect(
+        await rawGet(app.url, `${route}a#frag`, "https://evil.example"),
+      ).toMatch(/^HTTP\/1\.1 403 /);
+    }
+    for (const suffix of [
+      "app.js#x",
+      "a#b.js",
+      "a%.js",
+      "%ZZ.txt",
+      "%E0%A4%A.js",
+      "%E0%A4.js",
+      "%FF.js",
+      "a%2Fb.js",
+      "a%2fb.js",
+      "a%5Cb.js",
+      "a%5cb.js",
+      ".env",
+      "%2eenv.js",
+      "app.js?x=1",
+      "a%09b.js",
+      "a$b.js",
+    ]) {
+      expect(await rawGet(app.url, `/frame/${suffix}`), suffix).toContain(
+        '"code":"BadRequest"',
+      );
+    }
+    const disabled = await start();
+    expect(await rawGet(disabled.url, "/resources/a#frag")).toMatch(
+      /^HTTP\/1\.1 404 /,
+    );
+    expect(readAsset).not.toHaveBeenCalled();
+    expect(readResource).not.toHaveBeenCalled();
+    expect(renderFrontend).not.toHaveBeenCalled();
   });
 
   it("enforces /resources/* traversal, encoding, origin, and readResource header/error bounds", async () => {
@@ -873,53 +1055,16 @@ describe("local server", { tags: ["release-e2e"] }, () => {
       },
     });
 
-    const rawGet = (
-      rawPath: string,
-      headers: Record<string, string> = {},
-    ): Promise<number> => {
-      const target = new URL(app.url);
-      return new Promise((resolve, reject) => {
-        const req = httpRequest(
-          {
-            hostname: target.hostname,
-            port: Number(target.port),
-            path: rawPath,
-            method: "GET",
-            headers,
-          },
-          (res) => {
-            res.resume();
-            res.once("end", () => {
-              resolve(res.statusCode ?? 0);
-            });
-          },
-        );
-        req.once("error", reject);
-        req.end();
-      });
-    };
-
-    for (const badResourcePath of [
-      "/resources/",
-      "/resources/%2e%2e/secret",
-      "/resources/..%2fsecret",
-      "/resources/../1234567890secret",
-      "/resources/%2e%2e/1234567890secret",
-      "/resources/%E0%A4%A",
-      "/resources/a/%00/b",
-      "/resources/a//b",
+    for (const suffix of [
+      "bad-content-type",
+      "empty-content-type",
+      "bad-cache-control",
+      "throws",
     ]) {
-      expect(await rawGet(badResourcePath)).toBe(400);
+      expect(
+        (await fetch(new URL(`/resources/${suffix}`, app.url))).status,
+      ).toBe(400);
     }
-    expect(
-      await rawGet("/resources/bytes.bin", { Origin: "https://evil.example" }),
-    ).toBe(403);
-    expect(seenPaths).toEqual([]);
-
-    expect(await rawGet("/resources/bad-content-type")).toBe(400);
-    expect(await rawGet("/resources/empty-content-type")).toBe(400);
-    expect(await rawGet("/resources/bad-cache-control")).toBe(400);
-    expect(await rawGet("/resources/throws")).toBe(400);
 
     const binary = await fetch(new URL("resources/bytes.bin", app.url));
     expect(binary.status).toBe(200);
@@ -927,5 +1072,12 @@ describe("local server", { tags: ["release-e2e"] }, () => {
     expect(new Uint8Array(await binary.arrayBuffer())).toEqual(
       new Uint8Array([1, 2, 3, 4]),
     );
+    expect(seenPaths).toEqual([
+      "bad-content-type",
+      "empty-content-type",
+      "bad-cache-control",
+      "throws",
+      "bytes.bin",
+    ]);
   });
 });

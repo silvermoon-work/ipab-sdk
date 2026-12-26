@@ -11,6 +11,10 @@ import {
   object,
   safeResourceDownloadPath,
 } from "../src/protocol.js";
+import {
+  invalidDownloadPaths,
+  validDownloadPaths,
+} from "./resource-path-fixtures.js";
 
 describe("bounded JSON", { tags: ["unit"] }, () => {
   it("accepts plain finite JSON and rejects unsafe values", () => {
@@ -76,7 +80,7 @@ describe("bounded JSON", { tags: ["unit"] }, () => {
     await expect(bad.invoke("x", tools)).rejects.toThrow("Expected string");
   });
 
-  it("supports custom response limits, PayloadLimitError kinds, and safe download paths", () => {
+  it("supports custom response limits and PayloadLimitError kinds", () => {
     const big = "a".repeat(128 * 1024);
     expect(() => json(big)).toThrow(PayloadLimitError);
     expect(json(big, { maxBytes: 256 * 1024 })).toBe(big);
@@ -112,24 +116,13 @@ describe("bounded JSON", { tags: ["unit"] }, () => {
         handle: (input) => input,
       }),
     ).toThrow(/maxResponseNodes/);
+  });
 
-    expect(safeResourceDownloadPath("/resources/export.html")).toBe(
-      "/resources/export.html",
-    );
-    expect(
-      safeResourceDownloadPath(
-        "/resources/bundle/assets/my%20diagram.svg?rev=2",
-      ),
-    ).toBe("/resources/bundle/assets/my%20diagram.svg?rev=2");
-    for (const invalid of [
-      "/frame/index.html",
-      "https://evil.example/resources/a.html",
-      "/resources/",
-      "/resources/../secret",
-      "/resources/a\\b",
-      "/resources/a\nb",
-      "/resources/%E0%A4%A",
-    ]) {
+  it("validates download URLs without rewriting path or query", () => {
+    for (const path of validDownloadPaths) {
+      expect(safeResourceDownloadPath(path)).toBe(path);
+    }
+    for (const invalid of [...invalidDownloadPaths, null, 123, {}]) {
       expect(() => safeResourceDownloadPath(invalid)).toThrow(
         "Invalid resource download path",
       );

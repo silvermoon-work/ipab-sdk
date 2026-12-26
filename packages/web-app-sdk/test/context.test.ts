@@ -182,6 +182,49 @@ describe(
       ]);
     });
 
+    it("keeps literal frontend paths distinct in default Bundle download targets", async () => {
+      const cases = [
+        ["C%23/a%2520b.js", "/web#/%20/100%/C#/a%20b.js", "literal percent"],
+        ["C%23/a%20b.js", "/web#/%20/100%/C#/a b.js", "space"],
+      ] as const;
+      const files = new Map(
+        cases.map(([, path, body]) => [`${VALID_CID}:${path}`, body]),
+      );
+      const downloadFile = vi.fn(
+        ({ target }: Parameters<KernelClient["downloadFile"]>[0]) => {
+          const body = files.get(`${target.root}:${target.path}`);
+          if (body === undefined)
+            throw new Error("Missing exact Bundle target");
+          return Promise.resolve({
+            stream: Readable.from([Buffer.from(body)]),
+          });
+        },
+      );
+      const ctx = createCtx(["--app-cid", VALID_CID], {
+        downloadFile,
+      } as unknown as KernelClient);
+      const app = createWebKernelApp({
+        frontendRoot: "web#/%20/100%",
+        handlers: {},
+      });
+      activeApps.push(app);
+      const result = await sendControl(app, ctx, '{"op":"web.start"}');
+      if (!result.ok) throw new Error(result.error.message);
+      for (const [suffix, , body] of cases) {
+        const response = await fetch(new URL(`/frame/${suffix}`, result.url));
+        expect(response.status).toBe(200);
+        expect(Buffer.from(await response.arrayBuffer())).toEqual(
+          Buffer.from(body),
+        );
+      }
+      expect(
+        (await fetch(new URL("/frame/C%23%2Fa%2520b.js", result.url))).status,
+      ).toBe(400);
+      expect(
+        downloadFile.mock.calls.map(([request]) => request.target),
+      ).toEqual(cases.map(([, path]) => ({ root: VALID_CID, path })));
+    });
+
     it("handles malformed, unknown, missing-source, and concurrent web.start control requests", async () => {
       const ctx = createCtx();
       const app = createWebKernelApp({

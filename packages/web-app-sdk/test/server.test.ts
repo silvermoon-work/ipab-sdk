@@ -901,6 +901,10 @@ describe("local server", { tags: ["release-e2e"] }, () => {
         createWebKernelApp({ frontendRoot, readAsset, handlers: {} }),
       ).toThrow("Invalid asset path");
     }
+    expect(() => {
+      // @ts-expect-error Exercise a JavaScript caller missing the required option.
+      createWebKernelApp({ readAsset, handlers: {} });
+    }).toThrow("Invalid asset path");
     expect(readAsset).not.toHaveBeenCalled();
   });
 

@@ -300,8 +300,9 @@ const mime: Record<string, string> = {
   woff2: "font/woff2",
 };
 
-function safeAssetPath(path: string): string {
+function safeAssetPath(path: unknown): string {
   if (
+    typeof path !== "string" ||
     path
       .split("/")
       .some(

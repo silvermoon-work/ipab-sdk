@@ -55,7 +55,7 @@ await runWebApp({
 - **Asset streaming**: streams static frontend assets from the App Bundle via
   `ctx.client.downloadFile({ target: { root: appCid, path: "/..." } })` using
   `--app-cid` from `ctx.argv` or `options.appCid`, or a custom
-  `options.readAsset(path, signal)` reader.
+  `options.readAsset(path, { signal })` reader.
 - **Browser launch**: `openBrowser` defaults to `false` under Kernel ABI 1.0.0
   so the Host controls browser opening; `--no-open` in `ctx.argv` always
   disables launching.

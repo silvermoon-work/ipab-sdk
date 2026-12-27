@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import type { BundleType } from "@ipab/bundle/data";
+import type { BundleType } from "@ipab/bundle";
 import { defineViewer, type ViewerCodec } from "../src/declarations.js";
 import {
   createCardPreviewPatch,

@@ -5,7 +5,7 @@ import {
   parseBundleManifest,
   parseBundleType,
   safePath,
-} from "@ipab/bundle/data";
+} from "@ipab/bundle";
 import { CID } from "multiformats/cid";
 import type { ViewerBundleReader } from "./declarations.js";
 

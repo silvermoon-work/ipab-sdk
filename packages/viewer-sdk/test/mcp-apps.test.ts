@@ -1,4 +1,4 @@
-import { encodeSchema, type BundleType } from "@ipab/bundle/data";
+import { encodeSchema, type BundleType } from "@ipab/bundle";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";

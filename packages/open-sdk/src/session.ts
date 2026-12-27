@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { encodeSchema, safePath } from "@ipab/bundle/data";
+import { encodeSchema, safePath } from "@ipab/bundle";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { CID } from "multiformats/cid";
 import {

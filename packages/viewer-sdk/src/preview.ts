@@ -4,7 +4,7 @@ import {
   safePath,
   validateBundleThumbnailPath,
   type BundlePreviewMetadata,
-} from "@ipab/bundle/data";
+} from "@ipab/bundle";
 
 export type CardPreviewFilePatch = Readonly<Record<string, Uint8Array>>;
 

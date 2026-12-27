@@ -2,7 +2,7 @@ import {
   encodeSchema,
   type BundleManifest,
   type BundleType,
-} from "@ipab/bundle/data";
+} from "@ipab/bundle";
 import { normalizeAssetPath, normalizeAssetRoot } from "@ipab/mcp-apps-sdk";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 export { ImageContentSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -11,7 +11,7 @@ export type {
   ImageContent,
 } from "@modelcontextprotocol/sdk/types.js";
 
-/** Alias for exact Bundle Type definition from @ipab/bundle/data. */
+/** Alias for exact Bundle Type definition from @ipab/bundle. */
 export type BundleTypeDefinition = BundleType;
 
 /** A synchronous runtime validator; Zod schemas satisfy this contract. */

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { encodeSchema, type BundleType } from "@ipab/bundle/data";
+import { encodeSchema, type BundleType } from "@ipab/bundle";
 import {
   createEditorMcpServer,
   createOpenSession,
@@ -526,7 +526,7 @@ describe("bootEditorView", () => {
           typeCid,
           type: noteType,
           manifest: {
-            version: "1",
+            version: 0,
             type: "type.yaml",
             title: "T",
             description: "D",

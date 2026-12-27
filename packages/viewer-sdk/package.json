@@ -1,6 +1,6 @@
 {
   "name": "@ipab/viewer-sdk",
-  "version": "0.3.0-rc.0",
+  "version": "0.3.0-rc.1",
   "private": false,
   "description": "Read-only IPAB Viewer SDK for human viewing, structured pointing/selection feedback, and read-only Bundle queries on Kernel ABI 1.0.0.",
   "type": "module",

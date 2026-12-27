@@ -244,7 +244,7 @@ describe(
   { tags: ["release-e2e"] },
   () => {
     it(
-      "verifies MCP initialize/tool/asset read, Viewer query, Editor derive + readback + CAS submit, and clean session.stop against live ipab-kernel@0.3.1-rc.0",
+      "verifies MCP initialize/tool/asset read, Viewer query, Editor derive + readback + CAS submit, and clean session.stop against live ipab-kernel@0.3.1-rc.1",
       { timeout: 90_000 },
       async () => {
         const runId = randomUUID().slice(0, 8);
@@ -286,7 +286,7 @@ describe(
           const client = new KernelClient({ stateDir });
           await waitForDaemonReady(client, 10_000);
           const hostInfo = await client.kernel.inspect();
-          expect(hostInfo.implementation.version).toBe("0.3.1-rc.0");
+          expect(hostInfo.implementation.version).toBe("0.3.1-rc.1");
 
           const rosterJws = signCompactJws(coldRoot, "ipab-roster-v1+jws", {
             root: coldRoot.keyId,
@@ -391,7 +391,7 @@ const noteViewer = defineViewer({
     {
       type: noteType,
       async load(bundle) {
-        const bytes = await readViewerFile(await bundle.readFile("note.json"), 1024 * 1024);
+        const bytes = await readViewerFile(await bundle.readFile("C#/%20literal.json"), 1024 * 1024);
         return JSON.parse(new TextDecoder().decode(bytes));
       },
     },
@@ -445,14 +445,15 @@ const noteEditor = defineEditor({
     {
       type: noteType,
       async load(bundle) {
-        const stream = await bundle.readFile("note.json");
+        const stream = await bundle.readFile("C#/%20literal.json");
         const bytes = await readAllBytes(stream);
         return JSON.parse(new TextDecoder().decode(bytes));
       },
       save(model) {
         return {
           files: {
-            "note.json": new TextEncoder().encode(JSON.stringify(model)),
+            "C#/%20literal.json": new TextEncoder().encode(JSON.stringify(model)),
+            "C#/ literal.json": new TextEncoder().encode("{}"),
           },
         };
       },
@@ -490,7 +491,7 @@ await runEditor({
     const baseFiles = [
       {
         path: dir + "/.bundle.yaml",
-        bytes: Buffer.from("title: Derived Note\\ndescription: Derived E2E bundle\\nentry: note.json\\ntype: type.yaml\\npreview: preview.json\\n", "utf8"),
+        bytes: Buffer.from("title: Derived Note\\ndescription: Derived E2E bundle\\nentry: 'C#/%20literal.json'\\ntype: type.yaml\\npreview: preview.json\\n", "utf8"),
       },
       {
         path: dir + "/type.yaml",
@@ -613,7 +614,7 @@ await runEditor({
             {
               path: "/docs/viewer-note/.bundle.yaml",
               content: Buffer.from(
-                "title: Viewer Note\ndescription: Viewer E2E document\nentry: note.json\ntype: type.yaml\npreview: preview.json\n",
+                "title: Viewer Note\ndescription: Viewer E2E document\nentry: 'C#/%20literal.json'\ntype: type.yaml\npreview: preview.json\n",
                 "utf8",
               ),
             },
@@ -629,7 +630,7 @@ await runEditor({
               ),
             },
             {
-              path: "/docs/viewer-note/note.json",
+              path: "/docs/viewer-note/C#/%20literal.json",
               content: Buffer.from(
                 JSON.stringify({ title: "Hello Kernel", body: "Read-only" }),
                 "utf8",
@@ -639,7 +640,7 @@ await runEditor({
             {
               path: "/docs/editor-note/.bundle.yaml",
               content: Buffer.from(
-                "title: Editor Note\ndescription: Editor E2E document\nentry: note.json\ntype: type.yaml\npreview: preview.json\n",
+                "title: Editor Note\ndescription: Editor E2E document\nentry: 'C#/%20literal.json'\ntype: type.yaml\npreview: preview.json\n",
                 "utf8",
               ),
             },
@@ -655,7 +656,7 @@ await runEditor({
               ),
             },
             {
-              path: "/docs/editor-note/note.json",
+              path: "/docs/editor-note/C#/%20literal.json",
               content: Buffer.from(
                 JSON.stringify({ title: "Draft 1", body: "Initial" }),
                 "utf8",
@@ -803,7 +804,10 @@ await runEditor({
 
             // Readback derived bundle directly from real ipab-kernel
             const readbackDownload = await client.downloadFile({
-              target: { root: deriveOut.bundleCid, path: "/note.json" },
+              target: {
+                root: deriveOut.bundleCid,
+                path: "/C#/%20literal.json",
+              },
             });
             const readbackJson = JSON.parse(
               await readStreamUtf8(readbackDownload.stream),
@@ -812,6 +816,10 @@ await runEditor({
               title: "Draft 1",
               body: "Updated via Kernel E2E",
             });
+            const spaceDownload = await client.downloadFile({
+              target: { root: deriveOut.bundleCid, path: "/C#/ literal.json" },
+            });
+            expect(await readStreamUtf8(spaceDownload.stream)).toBe("{}");
 
             // CAS submit with matching expectedBundleCid succeeds
             const submitResp = await sendMcpRequest(
@@ -871,7 +879,7 @@ await runEditor({
               changes: [
                 {
                   kind: "bind",
-                  path: "/docs/editor-note/note.json",
+                  path: "/docs/editor-note/C#/%20literal.json",
                   cid: extNoteUpload.cid,
                   expect: { kind: "any" },
                 },

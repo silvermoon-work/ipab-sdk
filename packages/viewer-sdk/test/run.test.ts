@@ -5,7 +5,7 @@ import {
   type KernelAppContext,
   type KernelClient,
 } from "@ipab/app-sdk";
-import { encodeSchema, type BundleType } from "@ipab/bundle/data";
+import { encodeSchema, type BundleType } from "@ipab/bundle";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {

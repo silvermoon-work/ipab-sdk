@@ -16,6 +16,33 @@ dependencies.
 | [`@ipab/viewer-sdk`](./packages/viewer-sdk)               | Layer 2 IPAB Viewer SDK for read-only human viewing, structured selection/feedback, and Agent-driven editing with live sync. |
 | [`@ipab/web-app-sdk`](./packages/web-app-sdk)             | Local browser bridge for trusted Node IPAB applications.                                                                     |
 
+## App templates
+
+- [Node](./templates/node/README.md): minimal Layer 0 Node.js app.
+- [Web App](./templates/web-app/README.md): local browser UI for a trusted Node
+  app.
+- [MCP App](./templates/mcp-app/README.md): MCP Apps tool and embedded UI.
+- [Open App](./templates/open-app/README.md): editable document app.
+
+These Template Bundles are repository assets, not workspace or npm packages.
+Render them from the SDK checkout with `@ipab/cli@0.2.0-rc.0` and its matching
+daemon. The 0.3 CLI does not provide `template render` or the
+`@ipab/cli/devtools` export used by generated projects. Use the explicit local
+bundle paths in the template guides rather than catalog names.
+
+On Windows, set `$ipab` to the absolute path of the pinned CLI executable and
+`$stateDir` to an unused directory reserved for it. Keep the following
+environment variables set in the same PowerShell session for rendering and
+building; generated projects invoke the pinned CLI through `pnpm build`.
+
+```powershell
+$env:IPAB_STATE_DIR = $stateDir
+$env:IPAB_STORE_DIR = Join-Path $stateDir 'store'
+& $ipab daemon start
+```
+
+After building, run `& $ipab daemon stop` in the same session.
+
 ## Dependency boundary
 
 The package graph is acyclic: `@ipab/app-sdk` (`0.2.0-rc.0`, Kernel ABI 1.0.0)

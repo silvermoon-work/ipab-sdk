@@ -69,7 +69,9 @@ void startMcpApp({
   mcpApp,
   // onShutdownRequest: (request) => { ... },
 })
-  .then((running) => running.closed)
+  .then(async (running: { readonly closed: Promise<unknown> } | void) => {
+    await running?.closed;
+  })
   .catch((error: unknown) => {
     console.error(error);
     process.exitCode = 1;
